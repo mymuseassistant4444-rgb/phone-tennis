@@ -120,8 +120,8 @@ wss.on('connection', (ws) => {
 
     // --- Relay: controller -> display ----------------------------------
     if (ws._role === 'controller') {
-      // swing / sensor / calibrate / ping — forward verbatim, tag the sender.
-      if (['swing', 'sensor', 'ping'].includes(msg.type)) {
+      // swing / sensor / move / calibrate / ping — forward verbatim, tag the sender.
+      if (['swing', 'sensor', 'move', 'ping'].includes(msg.type)) {
         msg.playerIndex = ws._playerIndex;
         send(room.display, msg);
         if (msg.type === 'ping') send(ws, { type: 'pong', t: msg.t });

@@ -47,6 +47,10 @@ Copy the `https://xxxx.trycloudflare.com` URL it prints, open **that** URL on th
 5. Swing when the ball reaches you. Timing matters: a swing in the ±250 ms window hits; close to the ideal contact point = **PERFECT!** (faster ball + slow-mo). A wild swing = miss.
 6. Aim left/right by tilting the phone at the moment of the swing. Harder swing = faster, deeper ball.
 
+**Moving in the game (real movement):** your player is no longer stuck — lean the phone left/right to run sideways, tip it forward to run toward the net, back to retreat. Walking a real step moves your player a step in the direction you are leaning (step detection from the accelerometer). A weak auto-assist still helps you reach the ball, and if you stand still the game takes over. On the phone you can switch Move to **Auto**; on the PC lobby you can pick Movement: Phone or Auto. Honest limit: a phone has no indoor position tracking, so this is tilt + step dead-reckoning, not centimetre GPS — but a real step sideways really does move your player sideways.
+
+**Serve:** serves now fly on a high arc that clears the net by a safe margin (fixed 2026-12-05 — the old flat serve hit the net every time, human or AI).
+
 **One phone only?** Pick **1 Player vs AI** on the PC and choose a difficulty. There is also a **Watch a demo rally** button — no phone needed at all.
 
 ## Controls (PC)

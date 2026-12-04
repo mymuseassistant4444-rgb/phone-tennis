@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Phone Tennis 🎾</title>
+<link rel="stylesheet" href="display.css">
+<script src="shared.js"></script>
+<!-- QR code, client-side only -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="game-container"></div>
+
+<!-- Scoreboard (always visible, even in Clean mode) -->
+<div id="scoreboard" class="hidden">
+  <div class="sb-player p1"><span class="dot"></span><span id="sb-name1">P1</span><span class="sb-score" id="sb-score1">0</span></div>
+  <div class="sb-mid"><div id="sb-games">0 – 0</div><div id="sb-rally">Rally 0</div></div>
+  <div class="sb-player p2"><span class="sb-score" id="sb-score2">0</span><span id="sb-name2">P2</span><span class="dot"></span></div>
+</div>
+
+<!-- Big centre popups: PERFECT! / ACE! / OUT! -->
+<div id="popup"></div>
+<div id="banner"></div>
+
+<!-- Start / lobby screen -->
+<div id="lobby" class="overlay">
+  <h1>🎾 PHONE TENNIS</h1>
+  <p class="sub">Your phone is the racket. The PC is the court.</p>
+  <div class="lobby-grid">
+    <div class="qr-box">
+      <div id="qrcode"></div>
+      <div id="room-code">····</div>
+      <p class="hint">Scan with your phone camera,<br>then tap <b>Join</b></p>
+      <div id="players-status">
+        <div class="p-status" id="ps1"><span class="dot"></span> Player 1 — waiting…</div>
+        <div class="p-status" id="ps2"><span class="dot"></span> Player 2 — waiting…</div>
+      </div>
+      <p class="hint small" id="join-url"></p>
+    </div>
+    <div class="menu">
+      <label>Mode
+        <select id="mode">
+          <option value="ai">1 Player vs AI 🤖</option>
+          <option value="2p" selected>2 Players 👥</option>
+        </select>
+      </label>
+      <label>AI Difficulty
+        <select id="difficulty">
+          <option value="easy">Easy</option>
+          <option value="medium" selected>Medium</option>
+          <option value="hard">Hard</option>
+        </select>
+      </label>
+      <label>Match length
+        <select id="match-length">
+          <option value="tennis" selected>Real tennis (15/30/40)</option>
+          <option value="quick">First to 5 — quick ⚡</option>
+        </select>
+      </label>
+      <button id="start-btn" class="big-btn">▶ START MATCH</button>
+      <button id="demo-btn" class="ghost-btn">Watch a demo rally (no phone needed)</button>
+      <p class="keys">P pause &nbsp;·&nbsp; F fullscreen &nbsp;·&nbsp; R restart &nbsp;·&nbsp; H clean mode &nbsp;·&nbsp; D debug &nbsp;·&nbsp; M mute</p>
+      <p class="hint small">Longest rally: <b id="best-rally">0</b> &nbsp;·&nbsp; Works over HTTPS — deploy on Render or use Cloudflare Tunnel (see README)</p>
+    </div>
+  </div>
+</div>
+
+<!-- Pause / game-over overlay -->
+<div id="pause-overlay" class="overlay hidden"><h1 id="pause-title">PAUSED</h1><p id="pause-sub">Press P to resume</p></div>
+
+<!-- Debug overlay (key D) -->
+<div id="debug" class="hidden"></div>
+
+<!-- Mute / clean-mode hints -->
+<div id="corner-ui">
+  <button id="mute-btn" title="Mute (M)">🔊</button>
+  <span id="ping">ping —</span>
+</div>
+
+<script type="module" src="display.js"></script>
+</body>
+</html>

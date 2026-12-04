@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Phone Tennis — Racket</title>
+<link rel="stylesheet" href="controller.css">
+<script src="shared.js"></script>
+</head>
+<body>
+<div id="app">
+  <!-- Join screen -->
+  <div id="join-screen">
+    <div class="logo">🎾</div>
+    <h1>PHONE TENNIS</h1>
+    <p class="sub">Your phone is the racket</p>
+    <div class="room">Room <b id="room-code">····</b></div>
+    <button id="join-btn" class="big-btn">▶ JOIN AS PLAYER</button>
+    <p class="hint">Tap Join — iPhone will ask for<br>motion permission. Tap <b>Allow</b>.</p>
+    <p id="join-error" class="error"></p>
+  </div>
+
+  <!-- Racket screen -->
+  <div id="racket-screen" class="hidden">
+    <div id="flash"></div>
+    <button id="recalibrate" title="Recalibrate">🎯</button>
+    <div id="player-badge">PLAYER 1</div>
+    <div id="status">● Connected · — ms</div>
+    <div id="score">0 – 0</div>
+    <div id="big-state">Hold phone like a racket</div>
+    <button id="calibrate-btn" class="big-btn">🎯 CALIBRATE</button>
+    <p class="hint">Hold it like a racket, tap Calibrate,<br>then swing to hit!</p>
+    <div id="swing-meter"><div id="swing-fill"></div></div>
+    <div id="last-swing">—</div>
+    <div class="controls">
+      <label>Sensitivity <input type="range" id="sensitivity" min="8" max="30" value="15" step="1"> <span id="sens-val">15</span></label>
+      <label>Hand
+        <select id="handedness"><option value="right">Right 🤜</option><option value="left">Left 🤛</option></select>
+      </label>
+    </div>
+    <div id="motion-debug">acc — · rot —</div>
+  </div>
+</div>
+<script src="controller.js"></script>
+</body>
+</html>

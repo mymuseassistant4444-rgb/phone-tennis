@@ -1,0 +1,623 @@
+// display.js — PC display client: three.js court + game simulation.
+// The display OWNS the game. Phones only send {swing} / {sensor}.
+// Server (server.js) is just a relay. Game logic is deterministic
+// enough to test mentally: fixed timestep, one ball, one hit at a time.
+import * as THREE from 'three';
+
+const C = window.PHONE_TENNIS;
+const $ = (id) => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rand = (a, b) => a + Math.random() * (b - a);
+
+// ---------------------------------------------------------------- state
+const state = {
+  phase: 'lobby',            // lobby | serve | rally | pointEnd | replay | over | paused
+  prevPhase: 'lobby',
+  mode: '2p', difficulty: 'medium', matchLength: 'tennis',
+  points: [0, 0],            // tennis points (0..3 = 0/15/30/40) or plain count in quick mode
+  games: [0, 0],
+  server: 0,                 // who serves next point
+  receiver: 1,
+  rally: 0, longestRally: parseInt(localStorage.getItem('pt-longest-rally') || '0', 10),
+  timeScale: 1, slowmoUntil: 0,
+  shake: 0, muted: false,
+  ballInPlay: false, bounces: 0, lastHitter: -1,
+  hitZoneEnterAt: 0,         // ms when ball entered current hitter's zone
+  serveWait: false,
+  replayFrames: [], recording: [],
+  aiTimer: null,
+  playersConnected: [false, false],
+  pingMs: null, lastPingSent: 0,
+  sensor: [{}, {}],          // latest sensor frame per player (racket tilt)
+  demo: false,
+};
+$('best-rally').textContent = state.longestRally;
+
+// ------------------------------------------------------------- WebSocket
+const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+const ws = new WebSocket(`${proto}//${location.host}`);
+let roomCode = new URLSearchParams(location.search).get('room') || '';
+ws.addEventListener('open', () => ws.send(JSON.stringify({ type: 'join-display', room: roomCode || undefined })));
+ws.addEventListener('message', (e) => {
+  let m; try { m = JSON.parse(e.data); } catch { return; }
+  if (m.type === 'room-created') {
+    roomCode = m.code;
+    const url = `${location.origin}/controller?room=${roomCode}`;
+    $('room-code').textContent = roomCode;
+    $('join-url').textContent = url;
+    // QRCode comes from the CDN in index.html; if it failed to load, the code text still works.
+    try { new QRCode($('qrcode'), { text: url, width: 180, height: 180, correctLevel: QRCode.CorrectLevel.M }); }
+    catch { $('qrcode').textContent = 'QR failed to load — type the code above'; }
+  }
+  if (m.type === 'room-status') {
+    state.playersConnected = m.players.map(p => p.connected);
+    m.players.forEach((p, i) => {
+      const el = $('ps' + (i + 1));
+      el.classList.toggle('on', p.connected);
+      el.innerHTML = `<span class="dot"></span> Player ${i + 1} — ${p.connected ? 'connected ✅' : 'waiting…'}`;
+    });
+  }
+  if (m.type === 'swing') onSwing(m.playerIndex, m);
+  if (m.type === 'sensor') state.sensor[m.playerIndex] = m;
+  if (m.type === 'pong') { state.pingMs = Date.now() - m.t; $('ping').textContent = `ping ${state.pingMs} ms`; }
+  if (m.type === 'player-disconnected') {
+    popup(`PLAYER ${m.playerIndex + 1} DROPPED`, 'Reconnecting… (30 s)');
+    if (state.phase === 'rally' || state.phase === 'serve') pauseGame(true);
+  }
+});
+setInterval(() => { if (ws.readyState === 1) { state.lastPingSent = Date.now(); ws.send(JSON.stringify({ type: 'ping', t: state.lastPingSent })); } }, C.PING_INTERVAL_MS);
+function sendToPhone(playerIndex, obj) { if (ws.readyState === 1) ws.send(JSON.stringify({ ...obj, playerIndex })); }
+function sendScoreToPhones() {
+  sendToPhone(0, { type: 'score', score: scoreText(), points: state.points, games: state.games });
+  sendToPhone(1, { type: 'score', score: scoreText(), points: state.points, games: state.games });
+}
+
+// ----------------------------------------------------------------- audio
+// All sounds are synthesised with WebAudio — no audio files needed.
+let audioCtx = null;
+function ac() { if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)(); if (audioCtx.state === 'suspended') audioCtx.resume(); return audioCtx; }
+function tone(freq, dur, type = 'sine', vol = 0.2, when = 0) {
+  if (state.muted) return;
+  try {
+    const c = ac(), o = c.createOscillator(), g = c.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, c.currentTime + when);
+    g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + when + dur);
+    o.connect(g).connect(c.destination); o.start(c.currentTime + when); o.stop(c.currentTime + when + dur);
+  } catch {}
+}
+function noise(dur, vol = 0.25, freq = 1200) {
+  if (state.muted) return;
+  try {
+    const c = ac(), len = c.sampleRate * dur, buf = c.createBuffer(1, len, c.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = c.createBufferSource(); src.buffer = buf;
+    const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq;
+    const g = c.createGain(); g.gain.value = vol;
+    src.connect(f).connect(g).connect(c.destination); src.start();
+  } catch {}
+}
+const sfx = {
+  hit: (power = 0.5) => { noise(0.08, 0.3 + power * 0.3, 900); tone(180, 0.09, 'triangle', 0.25); },
+  bounce: () => tone(220, 0.07, 'sine', 0.18),
+  net: () => noise(0.15, 0.2, 400),
+  cheer: () => { noise(0.9, 0.16, 2500); tone(523, 0.3, 'sine', 0.08, 0); tone(659, 0.3, 'sine', 0.08, 0.1); tone(784, 0.4, 'sine', 0.08, 0.2); },
+  jingle: () => { [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.18, 'sine', 0.15, i * 0.09)); },
+  perfect: () => { tone(1046, 0.12, 'sine', 0.2); tone(1568, 0.2, 'sine', 0.2, 0.08); },
+};
+
+// -------------------------------------------------------------- three.js
+const container = $('game-container');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5)); // perf cap
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+container.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87b5e0);
+scene.fog = new THREE.Fog(0x87b5e0, 45, 110);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 200);
+const CAM_HOME = new THREE.Vector3(0, 9.5, 17.5);   // behind P1 baseline, elevated
+camera.position.copy(CAM_HOME);
+camera.lookAt(0, 0.5, -2);
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+const sun = new THREE.DirectionalLight(0xfff2d9, 1.6);
+sun.position.set(12, 22, 8);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);                 // perf: 1024, not 2048
+sun.shadow.camera.left = -20; sun.shadow.camera.right = 20;
+sun.shadow.camera.top = 20; sun.shadow.camera.bottom = -20;
+scene.add(sun);
+
+// Court: blue playing area on green surround, white lines as thin boxes.
+const mat = (c, r = 0.9) => new THREE.MeshStandardMaterial({ color: c, roughness: r });
+function box(w, h, d, color, x, y, z, shadow = false) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color));
+  m.position.set(x, y, z); m.receiveShadow = true; if (shadow) m.castShadow = true;
+  scene.add(m); return m;
+}
+box(60, 0.1, 44, 0x2e7d4f, 0, -0.05, 0);                       // surround
+box(C.COURT_WIDTH + 3, 0.12, C.COURT_LENGTH + 4, 0x2f6fb2, 0, 0, 0); // blue court
+// Lines (white, slightly raised so they never z-fight)
+const line = (w, d, x, z) => box(w, 0.02, d, 0xffffff, x, 0.07, z);
+line(C.COURT_WIDTH, 0.12, 0, -C.COURT_LENGTH / 2); line(C.COURT_WIDTH, 0.12, 0, C.COURT_LENGTH / 2);
+line(0.12, C.COURT_LENGTH, -C.COURT_WIDTH / 2, 0); line(0.12, C.COURT_LENGTH, C.COURT_WIDTH / 2, 0);
+line(C.SINGLES_WIDTH, 0.1, 0, -C.COURT_LENGTH / 2 + 0.05); // singles sidelines are visual only here
+line(C.COURT_WIDTH, 0.1, 0, -C.SERVICE_LINE_Z); line(C.COURT_WIDTH, 0.1, 0, C.SERVICE_LINE_Z);
+line(0.1, C.SERVICE_LINE_Z * 2, 0, 0); // centre service line
+// Net
+const net = new THREE.Mesh(new THREE.BoxGeometry(C.COURT_WIDTH + 1, C.NET_HEIGHT, 0.08),
+  new THREE.MeshStandardMaterial({ color: 0x111111, transparent: true, opacity: 0.55 }));
+net.position.set(0, C.NET_HEIGHT / 2, 0); scene.add(net);
+box(0.12, C.NET_HEIGHT, 0.12, 0xdddddd, -C.COURT_WIDTH / 2, C.NET_HEIGHT / 2, 0);
+box(0.12, C.NET_HEIGHT, 0.12, 0xdddddd, C.COURT_WIDTH / 2, C.NET_HEIGHT / 2, 0);
+// Simple stadium: 4 low stands so the frame reads as a stadium, not a void.
+[[-16, -14], [16, -14], [-16, 14], [16, 14]].forEach(([x, z]) => box(6, 3, 18, 0x475569, x, 1.5, z));
+// A few clouds (flat white blobs) for the sky.
+for (let i = 0; i < 5; i++) {
+  const cl = new THREE.Mesh(new THREE.SphereGeometry(rand(2, 3.5), 8, 6), mat(0xffffff, 1));
+  cl.scale.y = 0.45; cl.position.set(rand(-30, 30), rand(16, 22), rand(-30, 10)); scene.add(cl);
+}
+
+// Players: primitives only — capsule body, sphere head, racket (torus + handle).
+function makePlayer(color, isP1) {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.42, 0.9, 4, 10), mat(color));
+  body.position.y = 1.05; body.castShadow = true; g.add(body);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.32, 14, 12), mat(0xf2c89b));
+  head.position.y = 2.05; head.castShadow = true; g.add(head);
+  const cap = new THREE.Mesh(new THREE.SphereGeometry(0.34, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2), mat(color));
+  cap.position.y = 2.1; g.add(cap);
+  const racket = new THREE.Group();
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.06, 8, 20), mat(0x222222, 0.4));
+  const strings = new THREE.Mesh(new THREE.CircleGeometry(0.38, 20),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, side: THREE.DoubleSide }));
+  const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.7, 8), mat(0x8b5a2b, 0.6));
+  handle.position.y = -0.7; racket.add(rim, strings, handle);
+  racket.position.set(isP1 ? 0.65 : -0.65, 1.35, 0); g.add(racket);
+  g.userData.racket = racket;
+  g.position.set(0, 0, isP1 ? C.PLAYER_HOME_Z : -C.PLAYER_HOME_Z);
+  if (!isP1) g.rotation.y = Math.PI;
+  scene.add(g); return g;
+}
+const players = [makePlayer(0x22d3ee, true), makePlayer(0xf472b6, false)];
+
+// Ball + trail
+const ball = new THREE.Mesh(new THREE.SphereGeometry(C.BALL_RADIUS, 18, 14),
+  new THREE.MeshStandardMaterial({ color: 0xd4f542, roughness: 0.55 }));
+ball.castShadow = true; scene.add(ball);
+const TRAIL_N = 22;
+const trailGeo = new THREE.BufferGeometry();
+trailGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TRAIL_N * 3), 3));
+const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: 0xd4f542, transparent: true, opacity: 0.55 }));
+scene.add(trail);
+const trailPts = Array.from({ length: TRAIL_N }, () => new THREE.Vector3());
+
+// Particles: one Points pool reused for bursts + dust (no per-hit allocation).
+const P_MAX = 220;
+const pGeo = new THREE.BufferGeometry();
+pGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(P_MAX * 3), 3));
+const particles = new THREE.Points(pGeo, new THREE.PointsMaterial({ color: 0xffffff, size: 0.22, transparent: true, opacity: 0.95 }));
+scene.add(particles);
+const pData = Array.from({ length: P_MAX }, () => ({ life: 0, vel: new THREE.Vector3() }));
+let pCursor = 0;
+function burst(pos, color, n = 26, speed = 6) {
+  particles.material.color.set(color);
+  for (let i = 0; i < n; i++) {
+    const d = pData[pCursor];
+    d.life = rand(0.4, 0.9);
+    d.vel.set(rand(-1, 1), rand(0.2, 1.4), rand(-1, 1)).normalize().multiplyScalar(rand(2, speed));
+    pGeo.attributes.position.setXYZ(pCursor, pos.x, pos.y, pos.z);
+    pCursor = (pCursor + 1) % P_MAX;
+  }
+  pGeo.attributes.position.needsUpdate = true;
+}
+
+// ------------------------------------------------------------ ball state
+const ballState = {
+  pos: new THREE.Vector3(0, 1, C.PLAYER_HOME_Z - 1),
+  vel: new THREE.Vector3(),
+  spin: 0,           // >0 topspin (dips + kicks forward), <0 slice (floats)
+  inPlay: false,
+};
+function resetBallForServe() {
+  const s = state.server;
+  ballState.pos.set(0.6 * (s === 0 ? 1 : -1), 1.4, s === 0 ? C.PLAYER_HOME_Z - 1.2 : -C.PLAYER_HOME_Z + 1.2);
+  ballState.vel.set(0, 0, 0); ballState.spin = 0; ballState.inPlay = false;
+  state.bounces = 0; state.rally = 0; state.serveWait = true; state.phase = 'serve';
+  updateScoreboard();
+  $('banner').textContent = `Player ${s + 1} to serve — swing your phone!`;
+  $('banner').classList.add('show');
+  sendToPhone(s, { type: 'serve' });
+}
+
+// -------------------------------------------------------------- UI helpers
+let popupTimer = null;
+function popup(text, sub = '') {
+  const el = $('popup'); el.textContent = text;
+  el.classList.add('show');
+  if (sub) { $('banner').textContent = sub; $('banner').classList.add('show'); }
+  clearTimeout(popupTimer);
+  popupTimer = setTimeout(() => { el.classList.remove('show'); $('banner').classList.remove('show'); }, 1400);
+}
+function scoreText() {
+  if (state.matchLength === 'quick') return `${state.points[0]} – ${state.points[1]}`;
+  if (state.points[0] >= 3 && state.points[1] >= 3) {
+    if (state.points[0] === state.points[1]) return 'DEUCE';
+    return state.points[0] > state.points[1] ? 'AD – 40' : '40 – AD';
+  }
+  return `${C.POINTS_LABELS[state.points[0]]} – ${C.POINTS_LABELS[state.points[1]]}`;
+}
+function updateScoreboard() {
+  $('scoreboard').classList.remove('hidden');
+  $('sb-score1').textContent = state.matchLength === 'quick' ? state.points[0] : C.POINTS_LABELS[Math.min(state.points[0], 3)];
+  $('sb-score2').textContent = state.matchLength === 'quick' ? state.points[1] : C.POINTS_LABELS[Math.min(state.points[1], 3)];
+  $('sb-games').textContent = state.matchLength === 'quick' ? scoreText() : `${state.games[0]} – ${state.games[1]}  ·  ${scoreText()}`;
+  $('sb-rally').textContent = `Rally ${state.rally}` + (state.longestRally ? ` · Best ${state.longestRally}` : '');
+}
+
+// --------------------------------------------------------------- scoring
+function awardPoint(winner, reason) {
+  state.ballInPlay = false; ballState.inPlay = false;
+  state.phase = 'pointEnd';
+  if (state.rally > state.longestRally) {
+    state.longestRally = state.rally;
+    localStorage.setItem('pt-longest-rally', String(state.longestRally));
+    $('best-rally').textContent = state.longestRally;
+  }
+  const loser = 1 - winner;
+  if (reason === 'ACE') popup('ACE!', `Player ${winner + 1} takes the point`);
+  else if (reason === 'OUT') popup('OUT!', `Player ${winner + 1} takes the point`);
+  else if (reason === 'NET') popup('INTO THE NET!', `Player ${winner + 1} takes the point`);
+  else popup(`POINT — PLAYER ${winner + 1}`, reason || '');
+  if (state.rally >= 8) popup(`NICE RALLY x${state.rally}!`, `Point to Player ${winner + 1}`);
+  sfx.cheer();
+  // Match point slow-mo, then replay, then next serve / game over.
+  const matchPoint = isMatchPoint(winner);
+  if (matchPoint) { state.timeScale = 0.3; state.slowmoUntil = performance.now() + 1000; }
+
+  state.points[winner]++;
+  state.games[winner] += 0; // games only advance on a won game (below)
+  let gameWon = false, matchWon = false;
+  if (state.matchLength === 'quick') {
+    matchWon = state.points[winner] >= C.QUICK_MODE_TARGET;
+  } else {
+    // Real tennis: win the game at 4 points with a 2-point margin.
+    if (state.points[winner] >= 4 && state.points[winner] - state.points[loser] >= 2) {
+      gameWon = true; state.games[winner]++;
+      state.points = [0, 0];
+      matchWon = state.games[winner] >= 1 && state.games[winner] - state.games[loser] >= 1; // 1 game = match (short format)
+      // (First to 1 game keeps a Reels clip short; change the line above for best-of.)
+    }
+  }
+  updateScoreboard(); sendScoreToPhones();
+  startReplay();
+  setTimeout(() => {
+    if (matchWon) return endMatch(winner);
+    state.server = 1 - state.server; // serve alternates every point
+    resetBallForServe();
+  }, gameWon ? 2600 : 2200);
+}
+function isMatchPoint(winner) {
+  if (state.matchLength === 'quick') return state.points[winner] === C.QUICK_MODE_TARGET - 1;
+  return state.points[winner] === 3 && state.points[1 - winner] <= 2;
+}
+function endMatch(winner) {
+  state.phase = 'over';
+  popup(`🏆 PLAYER ${winner + 1} WINS!`, `${state.games[0]} – ${state.games[1]}  ·  Press R to play again`);
+  sfx.jingle(); sfx.cheer();
+  sendToPhone(0, { type: 'game-over', winner }); sendToPhone(1, { type: 'game-over', winner });
+  $('pause-title').textContent = `🏆 PLAYER ${winner + 1} WINS!`;
+  $('pause-sub').textContent = 'Press R to restart';
+  $('pause-overlay').classList.remove('hidden');
+}
+
+// ------------------------------------------------------------------ hits
+// Aim: swing.aim in [-1, 1] (left/right). Power 0..1. Returns target point.
+function targetFor(playerIndex, aim, power) {
+  const dir = playerIndex === 0 ? -1 : 1; // P1 hits toward -z, P2 toward +z
+  const depth = 4.5 + power * 4.5;         // harder = deeper
+  return new THREE.Vector3(
+    clamp(aim * (C.SINGLES_WIDTH / 2 - 0.4) + rand(-0.3, 0.3), -C.SINGLES_WIDTH / 2, C.SINGLES_WIDTH / 2),
+    0, dir * depth);
+}
+// Velocity that lands on `target` after flight time T (projectile maths).
+function velocityTo(target, from, speed) {
+  const dx = target.x - from.x, dz = target.z - from.z;
+  const dist = Math.hypot(dx, dz);
+  const T = clamp(dist / speed, 0.55, 1.4);
+  const vx = dx / T, vz = dz / T;
+  const vy = (0 - from.y - 0.5 * C.GRAVITY * T * T) / T; // land at y=0
+  return new THREE.Vector3(vx, vy, vz);
+}
+function doHit(playerIndex, swing, quality) {
+  const power = clamp(swing.power ?? 0.6, 0.15, 1);
+  const aim = clamp(swing.aim ?? 0, -1, 1);
+  const speed = clamp(C.BASE_HIT_SPEED + power * 14 + (quality === 'PERFECT' ? 5 : 0), C.MIN_HIT_SPEED, C.MAX_BALL_SPEED);
+  const target = targetFor(playerIndex, aim, power);
+  // AI / human error: a small chance the ball lands out (harder on Easy).
+  const err = state.mode === 'ai' && playerIndex === 1 ? { easy: 0.22, medium: 0.12, hard: 0.06 }[state.difficulty] : 0.04;
+  if (Math.random() < err) target.x = (C.SINGLES_WIDTH / 2 + rand(0.5, 1.6)) * (Math.random() < 0.5 ? -1 : 1);
+  ballState.vel.copy(velocityTo(target, ballState.pos, speed));
+  ballState.spin = swing.direction === 'backhand' ? -0.6 : 0.8; // slice vs topspin
+  ballState.inPlay = true; state.ballInPlay = true; state.lastHitter = playerIndex;
+  state.bounces = 0; state.rally++;
+  if (state.rally > 0) updateScoreboard();
+  sfx.hit(power);
+  burst(ballState.pos, 0xffffff, quality === 'PERFECT' ? 40 : 18, 5 + power * 6);
+  if (power > 0.75 || quality === 'PERFECT') state.shake = Math.max(state.shake, quality === 'PERFECT' ? 0.55 : 0.35);
+  if (quality === 'PERFECT') { popup('PERFECT!', ''); sfx.perfect(); state.timeScale = 0.35; state.slowmoUntil = performance.now() + 1000; }
+  sendToPhone(playerIndex, { type: 'hit', power, quality });
+  // Haptic + flash is done on the phone when it receives this 'hit'.
+}
+function onSwing(playerIndex, swing) {
+  if (state.phase === 'paused' || state.phase === 'lobby' || state.phase === 'over' || state.phase === 'replay') return;
+  // --- Serve -----------------------------------------------------------
+  if (state.phase === 'serve' && state.serveWait) {
+    if (playerIndex !== state.server) return; // only the server serves
+    const power = clamp(swing.power ?? 0.6, 0.2, 1);
+    const target = targetFor(playerIndex, swing.aim ?? 0, power);
+    target.z *= 0.85;
+    ballState.vel.copy(velocityTo(target, ballState.pos, C.BASE_HIT_SPEED + power * 10));
+    ballState.spin = 0.4; ballState.inPlay = true; state.ballInPlay = true;
+    state.lastHitter = playerIndex; state.serveWait = false; state.phase = 'rally'; state.bounces = 0;
+    $('banner').classList.remove('show');
+    sfx.hit(power); burst(ballState.pos, 0xffffff, 16, 5);
+    sendToPhone(playerIndex, { type: 'hit', power, quality: 'SERVE' });
+    return;
+  }
+  if (state.phase !== 'rally') return;
+  if (playerIndex === state.lastHitter) return; // can't hit twice in a row
+  // --- Timing: distance from the ideal contact point -------------------
+  const p = players[playerIndex].position;
+  const ideal = new THREE.Vector3(p.x, 1.1, p.z + (playerIndex === 0 ? -1.1 : 1.1));
+  const dist = ballState.pos.distanceTo(ideal);
+  const ballOnMySide = playerIndex === 0 ? ballState.pos.z > 0 : ballState.pos.z < 0;
+  const inZone = dist < C.HIT_ZONE_RADIUS && ballState.pos.y < C.HIT_ZONE_HEIGHT;
+  // Swing timestamp vs zone entry gives the ±250 ms window. If the ball
+  // entered the zone <250 ms ago (or is in it now) the swing counts.
+  const sinceZone = Date.now() - state.hitZoneEnterAt;
+  if (!inZone && !(ballOnMySide && sinceZone < C.TIMING_WINDOW_MS && dist < C.HIT_ZONE_RADIUS + 0.8)) {
+    // A wild swing while the ball is nowhere near: ignore it (practice swing),
+    // unless the ball is on their side and close — then it is a real miss.
+    if (ballOnMySide && dist < 4) popup('MISS!', '');
+    return;
+  }
+  const quality = dist < C.PERFECT_DIST ? 'PERFECT' : dist < C.GOOD_DIST ? 'GOOD' : 'LATE';
+  doHit(playerIndex, swing, quality);
+}
+
+// ------------------------------------------------------------------ AI
+// AI "swings" by calling onSwing() after a reaction delay when the ball
+// enters its zone. Difficulty = delay + error rate (see doHit).
+function maybeAISwing(dt) {
+  const ai = 1; // AI is always Player 2 in 1P mode (or fills an empty 2P slot)
+  if (state.phase !== 'rally' || state.lastHitter === ai) return;
+  const p = players[ai].position;
+  const dist = ballState.pos.distanceTo(new THREE.Vector3(p.x, 1.1, p.z + 1.1));
+  const delay = { easy: 0.45, medium: 0.28, hard: 0.14 }[state.difficulty];
+  if (dist < C.HIT_ZONE_RADIUS && ballState.pos.y < C.HIT_ZONE_HEIGHT && ballState.pos.z < 0) {
+    if (!state.aiTimer) state.aiTimer = setTimeout(() => {
+      state.aiTimer = null;
+      // Aim at the open court: away from P1's current x.
+      const aim = players[0].position.x > 0 ? rand(-1, -0.3) : rand(0.3, 1);
+      onSwing(ai, { power: rand(0.45, 0.9), aim, direction: Math.random() < 0.5 ? 'forehand' : 'backhand', timestamp: Date.now() });
+    }, delay * 1000);
+  }
+}
+function isAI(playerIndex) {
+  if (state.demo) return true;
+  if (state.mode === 'ai') return playerIndex === 1;
+  // In 2P mode an unconnected slot is filled by AI so the game still works.
+  return state.mode === '2p' && !state.playersConnected[playerIndex];
+}
+
+// --------------------------------------------------------------- physics
+let lastBounceSide = 0;
+function stepPhysics(dt) {
+  if (!ballState.inPlay) return;
+  const v = ballState.vel, p = ballState.pos;
+  v.y += C.GRAVITY * dt;
+  // Spin: topspin pulls the ball down / forward, slice floats it.
+  v.y += ballState.spin * 1.2 * dt;
+  p.addScaledVector(v, dt);
+  // Net collision: crossing z=0 below net height.
+  const prevZ = p.z - v.z * dt;
+  if (Math.sign(prevZ) !== Math.sign(p.z) && p.z !== 0 && Math.abs(p.z) < 1 && p.y < C.NET_HEIGHT + C.BALL_RADIUS) {
+    sfx.net(); burst(new THREE.Vector3(p.x, p.y, 0), 0xaaaaaa, 10, 3);
+    v.z *= -0.15; v.x *= 0.5; v.y = Math.min(v.y, 0.5); // ball dies on the net
+    if (state.lastHitter >= 0 && state.bounces === 0) awardPoint(1 - state.lastHitter, 'NET');
+    return;
+  }
+  // Bounce.
+  if (p.y <= C.BALL_RADIUS && v.y < 0) {
+    p.y = C.BALL_RADIUS;
+    v.y = -v.y * C.BOUNCE_RESTORE;
+    v.x *= (1 + ballState.spin * 0.08); v.z *= (1 + ballState.spin * 0.08);
+    sfx.bounce(); burst(new THREE.Vector3(p.x, 0.1, p.z), 0xd9c9a3, 8, 2.5);
+    state.bounces++;
+    const side = p.z > 0 ? 0 : 1; // which half did it land in
+    lastBounceSide = side;
+    const inCourt = Math.abs(p.x) <= C.SINGLES_WIDTH / 2 && Math.abs(p.z) <= C.COURT_LENGTH / 2;
+    if (state.bounces === 1) {
+      // First bounce decides in/out — but only if it is on the receiver's side.
+      const hitterSide = state.lastHitter === 0 ? 0 : 1;
+      if (side === hitterSide) { awardPoint(1 - state.lastHitter, 'OUT'); return; } // hit into own half
+      if (!inCourt) { awardPoint(1 - state.lastHitter, 'OUT'); return; }
+      if (state.lastHitter === state.server && state.rally === 0 && state.bounces === 1) {
+        // Serve must land in the service box; simplified: any in-court bounce counts.
+      }
+    }
+    if (state.bounces === 2) { awardPoint(state.lastHitter, ''); return; } // receiver let it bounce twice
+    if (Math.abs(v.y) < 1.2) { v.y = 0; } // settle rolling
+  }
+  // Ball flew out of the arena without bouncing (smashed long) — safety net.
+  if (Math.abs(p.x) > 30 || Math.abs(p.z) > 30 || p.y < -1) {
+    awardPoint(1 - (state.lastHitter >= 0 ? state.lastHitter : 0), 'OUT');
+  }
+}
+
+// ------------------------------------------------------------ auto-move
+// Phones control the swing only. Players run to the ball themselves.
+function movePlayers(dt) {
+  players.forEach((pl, i) => {
+    const home = new THREE.Vector3(i === 0 ? 0 : 0, 0, i === 0 ? C.PLAYER_HOME_Z : -C.PLAYER_HOME_Z);
+    let target = home.clone();
+    const ballComing = ballState.inPlay && ((i === 0 && ballState.vel.z > 0) || (i === 1 && ballState.vel.z < 0));
+    const ballOnMySide = (i === 0 && ballState.pos.z > 0) || (i === 1 && ballState.pos.z < 0);
+    if (ballState.inPlay && (ballComing || ballOnMySide)) {
+      // Run to the ball's x, stay a step behind it in z so the hit zone lines up.
+      target.set(clamp(ballState.pos.x, -C.SINGLES_WIDTH / 2, C.SINGLES_WIDTH / 2), 0,
+        clamp(ballState.pos.z + (i === 0 ? 1.1 : -1.1), i === 0 ? 2 : -C.PLAYER_HOME_Z - 1, i === 0 ? C.PLAYER_HOME_Z + 1 : -2));
+    }
+    const d = target.clone().sub(pl.position); d.y = 0;
+    const step = Math.min(d.length(), C.PLAYER_SPEED * dt);
+    if (d.length() > 0.01) pl.position.addScaledVector(d.normalize(), step);
+    // Face the net, lean into the run, and tilt the racket from the phone sensor.
+    pl.rotation.y = i === 0 ? 0 : Math.PI;
+    const s = state.sensor[i];
+    if (s && typeof s.ry === 'number') {
+      pl.userData.racket.rotation.z = clamp(-s.ry / 45, -0.9, 0.9);
+      pl.userData.racket.rotation.x = clamp((s.rx || 0) / 60, -0.6, 0.6);
+    }
+    // Idle bob so players never look frozen.
+    pl.position.y = Math.abs(Math.sin(performance.now() / 500 + i * 2)) * 0.03;
+  });
+  // Track when the ball enters the receiver's hit zone (for the timing window).
+  const receiver = 1 - state.lastHitter;
+  if (state.phase === 'rally' && state.lastHitter >= 0) {
+    const p = players[receiver].position;
+    const d = ballState.pos.distanceTo(new THREE.Vector3(p.x, 1.1, p.z + (receiver === 0 ? -1.1 : 1.1)));
+    if (d < C.HIT_ZONE_RADIUS && !state._inZone) { state.hitZoneEnterAt = Date.now(); state._inZone = true; }
+    if (d >= C.HIT_ZONE_RADIUS) state._inZone = false;
+  }
+}
+
+// ---------------------------------------------------------------- replay
+function startReplay() {
+  if (state.recording.length < 10) return;
+  state.replayFrames = state.recording.slice(-120); // last ~2 s at 60 fps — finishes before the next serve (2.2 s)
+  state.recording = [];
+  state.phase = 'replay';
+  $('banner').textContent = '↩ INSTANT REPLAY'; $('banner').classList.add('show');
+}
+function playReplay() {
+  const f = state.replayFrames.shift();
+  if (!f) { state.phase = 'pointEnd'; $('banner').classList.remove('show'); return; }
+  ball.position.copy(f.ball);
+  players[0].position.copy(f.p0); players[1].position.copy(f.p1);
+  camera.position.set(14, 4, 0); camera.lookAt(0, 1, 0); // side camera
+}
+
+// ------------------------------------------------------------------ loop
+let lastT = performance.now(), acc = 0;
+function animate(now) {
+  requestAnimationFrame(animate);
+  const rawDt = Math.min((now - lastT) / 1000, 0.1); lastT = now;
+  if (performance.now() > state.slowmoUntil) state.timeScale = 1;
+  const dt = rawDt * state.timeScale;
+
+  if (state.phase === 'replay') { playReplay(); }
+  else if (state.phase !== 'paused' && state.phase !== 'lobby' && state.phase !== 'over') {
+    movePlayers(dt);
+    // Fixed timestep physics.
+    acc += dt;
+    while (acc >= C.FIXED_DT) { stepPhysics(C.FIXED_DT); acc -= C.FIXED_DT; if (state.phase !== 'rally' && state.phase !== 'serve') break; }
+    if (state.phase === 'rally') { if (isAI(1)) maybeAISwing(dt); if (state.demo && isAI(0)) maybeAISwingP0(dt); }
+    if (state.phase === 'serve' && isAI(state.server)) {
+      if (!state._serveAi) state._serveAi = setTimeout(() => { state._serveAi = null; onSwing(state.server, { power: 0.7, aim: 0, direction: 'forehand', timestamp: Date.now() }); }, 900);
+    }
+    // Record for replay (ball + both players, 60 fps).
+    if (state.phase === 'rally' || state.phase === 'serve') {
+      state.recording.push({ ball: ballState.pos.clone(), p0: players[0].position.clone(), p1: players[1].position.clone() });
+      if (state.recording.length > 360) state.recording.shift();
+    }
+  }
+  // Ball mesh + trail follow the simulated ball (even in replay).
+  ball.position.copy(ballState.pos);
+  trailPts.pop(); trailPts.unshift(ballState.pos.clone());
+  trailPts.forEach((pt, i) => trailGeo.attributes.position.setXYZ(i, pt.x, pt.y, pt.z));
+  trailGeo.attributes.position.needsUpdate = true;
+  // Particles.
+  pData.forEach((d, i) => {
+    if (d.life <= 0) return;
+    d.life -= rawDt;
+    const pos = pGeo.attributes.position;
+    pos.setXYZ(i, pos.getX(i) + d.vel.x * rawDt, Math.max(0.05, pos.getY(i) + d.vel.y * rawDt), pos.getZ(i) + d.vel.z * rawDt);
+    d.vel.y -= 6 * rawDt;
+  });
+  pGeo.attributes.position.needsUpdate = true;
+  // Camera: gentle drift + shake on big hits. In replay the side camera wins.
+  if (state.phase !== 'replay') {
+    const t = now / 1000;
+    camera.position.set(
+      CAM_HOME.x + Math.sin(t * 0.25) * 0.6 + (state.shake ? rand(-1, 1) * state.shake : 0),
+      CAM_HOME.y + Math.sin(t * 0.4) * 0.25 + (state.shake ? rand(-1, 1) * state.shake : 0),
+      CAM_HOME.z + (state.shake ? rand(-1, 1) * state.shake * 0.5 : 0));
+    camera.lookAt(ballState.pos.x * 0.25, 1, -2 + ballState.pos.z * 0.08);
+    state.shake = Math.max(0, state.shake - rawDt * 1.4);
+  }
+  // Debug overlay.
+  if (!$('debug').classList.contains('hidden')) {
+    $('debug').textContent =
+      `phase ${state.phase} · ball ${ballState.pos.x.toFixed(1)},${ballState.pos.y.toFixed(1)},${ballState.pos.z.toFixed(1)}\n` +
+      `vel ${ballState.vel.length().toFixed(1)} m/s · rally ${state.rally} · bounces ${state.bounces}\n` +
+      `ping ${state.pingMs ?? '—'} ms · P1 ${state.playersConnected[0] ? '📱' : '—'} P2 ${state.playersConnected[1] ? '📱' : '—'} · ${Math.round(1 / Math.max(rawDt, 0.001))} fps`;
+  }
+  renderer.render(scene, camera);
+}
+// Demo mode: P0 is also AI (used when no phone is handy).
+function maybeAISwingP0(dt) {
+  const ai = 0;
+  if (state.phase !== 'rally' || state.lastHitter === ai) return;
+  const p = players[ai].position;
+  const dist = ballState.pos.distanceTo(new THREE.Vector3(p.x, 1.1, p.z - 1.1));
+  if (dist < C.HIT_ZONE_RADIUS && ballState.pos.y < C.HIT_ZONE_HEIGHT && ballState.pos.z > 0 && !state._ai0) {
+    state._ai0 = setTimeout(() => { state._ai0 = null; onSwing(ai, { power: rand(0.5, 0.85), aim: rand(-0.8, 0.8), direction: 'forehand', timestamp: Date.now() }); }, 260);
+  }
+}
+requestAnimationFrame(animate);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ------------------------------------------------------------- controls
+function startMatch(demo = false) {
+  state.demo = demo;
+  state.mode = demo ? 'ai' : $('mode').value;
+  state.difficulty = $('difficulty').value;
+  state.matchLength = $('match-length').value;
+  state.points = [0, 0]; state.games = [0, 0]; state.server = 0; state.rally = 0;
+  if (demo) { state.mode = 'ai'; }
+  $('lobby').classList.add('hidden');
+  $('pause-overlay').classList.add('hidden');
+  ac(); // unlock audio on the user gesture
+  resetBallForServe();
+  updateScoreboard();
+}
+$('start-btn').addEventListener('click', () => startMatch(false));
+$('demo-btn').addEventListener('click', () => startMatch(true));
+$('mute-btn').addEventListener('click', toggleMute);
+function toggleMute() { state.muted = !state.muted; $('mute-btn').textContent = state.muted ? '🔇' : '🔊'; }
+function pauseGame(force = false) {
+  if (state.phase === 'paused') { state.phase = state.prevPhase; $('pause-overlay').classList.add('hidden'); return; }
+  if (['rally', 'serve', 'pointEnd'].includes(state.phase) || force) {
+    state.prevPhase = state.phase; state.phase = 'paused';
+    $('pause-title').textContent = 'PAUSED'; $('pause-sub').textContent = 'Press P to resume';
+    $('pause-overlay').classList.remove('hidden');
+  }
+}
+addEventListener('keydown', (e) => {
+  if (e.key === 'p' || e.key === 'P') pauseGame();
+  if (e.key === 'f' || e.key === 'F') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {});
+  if (e.key === 'r' || e.key === 'R') { $('pause-overlay').classList.add('hidden'); $('lobby').classList.remove('hidden'); state.phase = 'lobby'; }
+  if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('clean');
+  if (e.key === 'd' || e.key === 'D') $('debug').classList.toggle('hidden');
+  if (e.key === 'm' || e.key === 'M') toggleMute();
+});
+updateScoreboard();

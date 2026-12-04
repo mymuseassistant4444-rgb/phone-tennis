@@ -1,0 +1,28 @@
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;background:#0b1020;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;touch-action:none;user-select:none}
+#app{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:20px;position:relative}
+.hidden{display:none!important}
+.logo{font-size:80px}
+h1{font-size:38px;letter-spacing:2px}
+.sub{opacity:.8;margin:6px 0 20px;font-size:18px}
+.room{font-size:22px;background:#1e293b;padding:12px 22px;border-radius:12px;margin-bottom:24px}
+.room b{letter-spacing:6px;font-size:26px}
+.big-btn{font-size:24px;font-weight:800;padding:18px 34px;border:0;border-radius:16px;background:linear-gradient(135deg,#22d3ee,#34d399);color:#06202a;cursor:pointer;width:100%;max-width:340px}
+.big-btn:active{transform:scale(.97)}
+.hint{opacity:.7;font-size:15px;line-height:1.5;margin-top:16px}
+.error{color:#f87171;margin-top:12px;font-weight:700;min-height:20px}
+#player-badge{font-size:26px;font-weight:900;padding:10px 24px;border-radius:999px;background:#22d3ee;color:#06202a}
+#status{margin-top:12px;font-size:16px;opacity:.85}
+#score{font-size:52px;font-weight:900;margin:14px 0 4px}
+#big-state{font-size:22px;font-weight:700;min-height:60px;display:flex;align-items:center;justify-content:center}
+#swing-meter{width:100%;max-width:340px;height:16px;background:#1e293b;border-radius:999px;overflow:hidden;margin:18px 0 8px}
+#swing-fill{height:100%;width:0%;background:linear-gradient(90deg,#22d3ee,#fde047,#f472b6);transition:width .12s}
+#last-swing{font-size:17px;opacity:.85;min-height:24px}
+.controls{margin-top:22px;display:flex;flex-direction:column;gap:14px;width:100%;max-width:340px;text-align:left;font-size:17px}
+.controls input[type=range]{width:100%;accent-color:#22d3ee}
+.controls select{font-size:17px;padding:8px;border-radius:8px;background:#1e293b;color:#fff;border:1px solid #334155;width:100%}
+#motion-debug{position:fixed;bottom:10px;left:0;right:0;font:12px monospace;opacity:.45}
+#recalibrate{position:fixed;top:14px;right:14px;font-size:26px;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.25);border-radius:12px;padding:10px 14px;color:#fff;z-index:5}
+#flash{position:fixed;inset:0;pointer-events:none;opacity:0;z-index:4}
+#flash.on{opacity:.45;transition:opacity .05s}
+#flash.off{opacity:0;transition:opacity .5s}

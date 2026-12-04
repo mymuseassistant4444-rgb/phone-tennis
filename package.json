@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.19.2","ws":"^8.17.1"},"description":"Phone Tennis — 3D tennis on PC, smartphones as motion-controlled rackets","engines":{"node":">=18"},"main":"server.js","name":"phone-tennis","scripts":{"dev":"node server.js","start":"node server.js"},"version":"1.0.0"}

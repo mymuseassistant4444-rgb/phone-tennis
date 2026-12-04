@@ -29,12 +29,13 @@
     <div id="score">0 – 0</div>
     <div id="big-state">Hold phone like a racket</div>
     <button id="calibrate-btn" class="big-btn">🎯 CALIBRATE</button>
-    <p class="hint">Hold it like a racket, tap Calibrate,<br>then swing to hit!<br>🏃 Move: lean the phone to run,<br>walk a real step to step in the game.</p>
+    <p class="hint">Hold it like a racket, tap Calibrate,<br>then swing to hit!<br>🏃 Move: walk a real step to step<br>in the game, or drag the joystick.</p>
     <div id="swing-meter"><div id="swing-fill"></div></div>
     <div id="last-swing">—</div>
+    <div id="joystick-zone"><div id="joystick-knob"></div><span>🕹️ drag to run</span></div>
     <div class="controls">
       <label>Move — how you run in the game
-        <select id="move-mode"><option value="phone">Lean + walk (real movement) 🏃</option><option value="off">Auto — game moves me</option></select>
+        <select id="move-mode"><option value="phone">Real steps + joystick 🏃</option><option value="off">Auto — game moves me</option></select>
       </label>
       <label>Sensitivity <input type="range" id="sensitivity" min="8" max="30" value="15" step="1"> <span id="sens-val">15</span></label>
       <label>Hand

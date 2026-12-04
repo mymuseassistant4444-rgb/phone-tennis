@@ -18,6 +18,9 @@ h1{font-size:38px;letter-spacing:2px}
 #swing-meter{width:100%;max-width:340px;height:16px;background:#1e293b;border-radius:999px;overflow:hidden;margin:18px 0 8px}
 #swing-fill{height:100%;width:0%;background:linear-gradient(90deg,#22d3ee,#fde047,#f472b6);transition:width .12s}
 #last-swing{font-size:17px;opacity:.85;min-height:24px}
+#joystick-zone{width:150px;height:150px;border-radius:50%;background:#1e293b;border:2px solid #334155;margin:16px auto 4px;display:flex;align-items:center;justify-content:center;position:relative;touch-action:none}
+#joystick-knob{width:58px;height:58px;border-radius:50%;background:linear-gradient(135deg,#22d3ee,#34d399);position:absolute;box-shadow:0 4px 14px rgba(0,0,0,.4)}
+#joystick-zone span{font-size:12px;opacity:.55;position:absolute;bottom:-20px;left:0;right:0}
 .controls{margin-top:22px;display:flex;flex-direction:column;gap:14px;width:100%;max-width:340px;text-align:left;font-size:17px}
 .controls input[type=range]{width:100%;accent-color:#22d3ee}
 .controls select{font-size:17px;padding:8px;border-radius:8px;background:#1e293b;color:#fff;border:1px solid #334155;width:100%}

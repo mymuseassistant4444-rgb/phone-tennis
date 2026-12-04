@@ -26,13 +26,43 @@ $('sensitivity').addEventListener('input', (e) => { threshold = +e.target.value;
 $('handedness').addEventListener('change', (e) => { handedness = e.target.value; localStorage.setItem('pt-handedness', handedness); });
 
 // --- Movement mode: how your real body moves your player -----------------
-// 'phone' (default): lean the phone to run + every real step moves you.
+// v2 (2026-12-05): NO tilt steering — Yousef is right, tilt is not
+// accurate enough. Two accurate methods instead:
+//   1. REAL STEPS: every real step moves your player in the direction
+//      you actually stepped. Direction comes from the step's own
+//      acceleration vector (rotated into your left/right + forward/back),
+//      not from how the phone is tilted.
+//   2. VIRTUAL JOYSTICK: drag on the phone screen — exact, no drift.
 // 'off': the game moves your player for you (old behaviour).
 let moveMode = localStorage.getItem('pt-move-mode') || 'phone';
 const moveModeEl = $('move-mode');
 if (moveModeEl) {
   moveModeEl.value = moveMode;
   moveModeEl.addEventListener('change', (e) => { moveMode = e.target.value; localStorage.setItem('pt-move-mode', moveMode); });
+}
+
+// --- Virtual joystick (exact steering, no sensor drift) -------------------
+// Drag anywhere in the joystick zone: up = run toward the net,
+// down = back to the baseline, left/right = sideways. The knob follows
+// your finger; release and the player stops.
+let joyX = 0, joyZ = 0;
+const joyZone = $('joystick-zone'), joyKnob = $('joystick-knob');
+function joySet(e) {
+  if (!joyZone) return;
+  const r = joyZone.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  let dx = (e.clientX - cx) / (r.width / 2), dy = (e.clientY - cy) / (r.height / 2);
+  const len = Math.hypot(dx, dy);
+  if (len > 1) { dx /= len; dy /= len; }
+  joyX = dx; joyZ = -dy; // screen-up = forward
+  if (joyKnob) joyKnob.style.transform = `translate(${dx * 34}px, ${dy * 34}px)`;
+}
+function joyEnd() { joyX = 0; joyZ = 0; if (joyKnob) joyKnob.style.transform = 'translate(0,0)'; }
+if (joyZone) {
+  joyZone.addEventListener('pointerdown', (e) => { joyZone.setPointerCapture(e.pointerId); joySet(e); });
+  joyZone.addEventListener('pointermove', (e) => { if (e.buttons) joySet(e); });
+  joyZone.addEventListener('pointerup', joyEnd);
+  joyZone.addEventListener('pointercancel', joyEnd);
 }
 
 // --- Calibration -----------------------------------------------------------
@@ -153,26 +183,24 @@ function handleMotion(e) {
     }
   }
 
-  // --- Real movement: tilt to run + steps to move -----------------------
-  // Tilt (relative to the calibrated neutral pose): lean the phone left /
-  // right to run sideways, tip its top forward to run toward the net,
-  // back to retreat to the baseline. This is continuous steering.
-  // Steps: a real step makes a sharp vertical bob in the linear accel.
-  // Each detected step (not while swinging) nudges the player 0.55 m in
-  // the direction the phone is currently leaning (forward by default).
-  // Honest limit: a phone has no GPS/UWB position indoors, so this is
-  // tilt + step dead-reckoning, not centimetre tracking — but a real
-  // step sideways / forward really does move your player that way.
-  const gammaRel = lastOrientation ? lastOrientation.gamma - neutral.gamma : 0;
-  const betaRel = lastOrientation ? lastOrientation.beta - neutral.beta : 0;
+  // --- Real movement v2: steps (direction from the step itself) ---------
+  // NO tilt steering: leaning is posture, not movement, and it drifts.
+  // A real step makes a sharp acceleration pulse. The pulse's direction
+  // IS the step direction: the phone is held screen-toward-you, so the
+  // phone's x-axis points to your left and its z-axis points toward you.
+  //   step right   -> phone accel x is negative  -> world right  (+dx)
+  //   step forward -> phone accel z is negative  -> forward      (+dz)
+  // So local (right, forward) = (-lx, -lz), normalised. If the pulse is
+  // mostly vertical (a step in place), it counts as a step forward.
+  // Joystick (joyX/joyZ) is the exact steering input sent in the sensor
+  // frame below; steps are discrete nudges sent as 'move' events.
   if (moveMode === 'phone') {
-    moveX = deadzone(clamp(gammaRel / C.TILT_MOVE_RANGE, -1, 1));
-    moveZ = deadzone(clamp(-betaRel / C.TILT_MOVE_RANGE, -1, 1));
+    moveX = joyX; moveZ = joyZ;
     if (mag > C.STEP_THRESHOLD && swingState === 'idle' && now - lastStepAt > C.STEP_COOLDOWN_MS) {
       lastStepAt = now;
-      let dx = moveX, dz = moveZ;
-      if (Math.hypot(dx, dz) < 0.3) { dx = 0; dz = 1; } // stepping with no lean = forward
-      const len = Math.hypot(dx, dz); dx /= len; dz /= len;
+      const horiz = Math.hypot(lx, lz);
+      let dx = 0, dz = 1;
+      if (horiz > 1.5) { dx = -lx / horiz; dz = -lz / horiz; }
       if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'move', dx: +(dx * C.STEP_SIZE).toFixed(2), dz: +(dz * C.STEP_SIZE).toFixed(2) }));
       $('last-swing').textContent = '👣 step — you moved!';
     }

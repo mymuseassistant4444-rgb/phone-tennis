@@ -21,6 +21,15 @@ window.PHONE_TENNIS = {
   MAX_BALL_SPEED: 38,       // m/s clamp — keeps rallies playable
   MIN_HIT_SPEED: 14,
   BASE_HIT_SPEED: 22,
+  NET_CLEARANCE_Y: 1.85,    // min ball height over the net — below this a shot is re-arced, never a net fault by construction
+  SERVE_MIN_FLIGHT: 0.85,   // serves fly longer (higher arc) than flat rally hits
+
+  // Real movement (phone -> player) — see controller.js
+  MOVE_DEADZONE: 0.12,      // tilt below this is ignored (holding still)
+  TILT_MOVE_RANGE: 30,      // degrees of tilt that map to full run speed
+  STEP_THRESHOLD: 3.2,      // m/s^2 linear-accel peak that counts as a step
+  STEP_COOLDOWN_MS: 350,
+  STEP_SIZE: 0.55,          // metres the player moves per real step
 
   // Hit timing (the core skill mechanic)
   HIT_ZONE_RADIUS: 2.4,     // metres from player centre to accept a swing

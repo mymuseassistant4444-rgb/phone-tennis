@@ -13,7 +13,7 @@ const rand = (a, b) => a + Math.random() * (b - a);
 const state = {
   phase: 'lobby',            // lobby | serve | rally | pointEnd | replay | over | paused
   prevPhase: 'lobby',
-  mode: '2p', difficulty: 'medium', matchLength: 'tennis',
+  mode: '2p', difficulty: 'medium', matchLength: 'tennis', movementMode: 'phone',
   points: [0, 0],            // tennis points (0..3 = 0/15/30/40) or plain count in quick mode
   games: [0, 0],
   server: 0,                 // who serves next point
@@ -58,7 +58,8 @@ ws.addEventListener('message', (e) => {
     });
   }
   if (m.type === 'swing') onSwing(m.playerIndex, m);
-  if (m.type === 'sensor') state.sensor[m.playerIndex] = m;
+  if (m.type === 'sensor') { m._t = Date.now(); state.sensor[m.playerIndex] = m; }
+  if (m.type === 'move') onStepMove(m.playerIndex, m);
   if (m.type === 'pong') { state.pingMs = Date.now() - m.t; $('ping').textContent = `ping ${state.pingMs} ms`; }
   if (m.type === 'player-disconnected') {
     popup(`PLAYER ${m.playerIndex + 1} DROPPED`, 'Reconnecting… (30 s)');
@@ -326,12 +327,31 @@ function targetFor(playerIndex, aim, power) {
     0, dir * depth);
 }
 // Velocity that lands on `target` after flight time T (projectile maths).
+// BUG FIX (2026-12-05): the old version picked the shortest flat flight
+// time, so the ball crossed the net at ~1.3 m — below net top + ball
+// radius (1.42 m) — and EVERY serve died in the net, human or AI.
+// Now the flight time is lengthened until the ball clears the net by
+// NET_CLEARANCE_Y (1.85 m). A longer T also raises vy, so the arc is
+// higher and the ball still lands exactly on target.
 function velocityTo(target, from, speed) {
   const dx = target.x - from.x, dz = target.z - from.z;
   const dist = Math.hypot(dx, dz);
-  const T = clamp(dist / speed, 0.55, 1.4);
-  const vx = dx / T, vz = dz / T;
-  const vy = (0 - from.y - 0.5 * C.GRAVITY * T * T) / T; // land at y=0
+  let T = clamp(dist / speed, 0.55, 1.4);
+  let vx = dx / T, vz = dz / T, vy = (0 - from.y - 0.5 * C.GRAVITY * T * T) / T;
+  for (let i = 0; i < 6; i++) {
+    vx = dx / T; vz = dz / T; vy = (0 - from.y - 0.5 * C.GRAVITY * T * T) / T; // land at y=0
+    // Does the ball cross the net (z=0) on its way? If so, how high is it there?
+    if (Math.sign(from.z) !== Math.sign(target.z) && vz !== 0) {
+      const tn = (0 - from.z) / vz; // time to reach the net
+      if (tn > 0 && tn < T) {
+        const yNet = from.y + vy * tn + 0.5 * C.GRAVITY * tn * tn;
+        if (yNet >= C.NET_CLEARANCE_Y) break; // clears with margin
+        T = Math.min(T + 0.18, 1.6); // fly longer = higher arc, same target
+        continue;
+      }
+    }
+    break;
+  }
   return new THREE.Vector3(vx, vy, vz);
 }
 function doHit(playerIndex, swing, quality) {
@@ -362,6 +382,8 @@ function onSwing(playerIndex, swing) {
     const power = clamp(swing.power ?? 0.6, 0.2, 1);
     const target = targetFor(playerIndex, swing.aim ?? 0, power);
     target.z *= 0.85;
+    // Serves must land in the service box (inside the service line).
+    target.z = clamp(target.z, -C.SERVICE_LINE_Z + 0.4, C.SERVICE_LINE_Z - 0.4);
     ballState.vel.copy(velocityTo(target, ballState.pos, C.BASE_HIT_SPEED + power * 10));
     ballState.spin = 0.4; ballState.inPlay = true; state.ballInPlay = true;
     state.lastHitter = playerIndex; state.serveWait = false; state.phase = 'rally'; state.bounces = 0;
@@ -461,25 +483,67 @@ function stepPhysics(dt) {
   }
 }
 
-// ------------------------------------------------------------ auto-move
-// Phones control the swing only. Players run to the ball themselves.
+// ------------------------------------------------------------ movement
+// REAL MOVEMENT (2026-12-05): a phone player now moves their character
+// with their own body, not just the swing.
+//   - Tilt/lean the phone left/right/forward/back -> the player runs that
+//     way (continuous, from the sensor stream, mx/mz in [-1, 1]).
+//   - Actually walking/stepping -> each detected step nudges the player
+//     0.55 m in the direction the phone is leaning (a 'move' event).
+// The phone's "forward" is toward the net for both players; left/right
+// are flipped for P2 because P2 faces the opposite way.
+// Auto-move is NOT gone: it stays as a weak assist (35%) while the phone
+// is steering, and takes over fully when there is no phone input, so a
+// player who stands still can still reach the ball. AI / demo = full auto.
+function onStepMove(playerIndex, m) {
+  if (state.phase === 'paused' || state.phase === 'lobby' || state.phase === 'over') return;
+  if (typeof playerIndex !== 'number' || !players[playerIndex]) return;
+  const p = players[playerIndex];
+  const dx = (m.dx || 0) * (playerIndex === 0 ? 1 : -1); // P2's right is world -x
+  const dz = (m.dz || 0) * (playerIndex === 0 ? -1 : 1); // forward = -z for P1, +z for P2
+  p.position.x = clamp(p.position.x + dx, -C.SINGLES_WIDTH / 2, C.SINGLES_WIDTH / 2);
+  p.position.z = clamp(p.position.z + dz,
+    playerIndex === 0 ? 1.5 : -C.PLAYER_HOME_Z - 1, playerIndex === 0 ? C.PLAYER_HOME_Z + 1 : -1.5);
+}
 function movePlayers(dt) {
   players.forEach((pl, i) => {
-    const home = new THREE.Vector3(i === 0 ? 0 : 0, 0, i === 0 ? C.PLAYER_HOME_Z : -C.PLAYER_HOME_Z);
+    const home = new THREE.Vector3(0, 0, i === 0 ? C.PLAYER_HOME_Z : -C.PLAYER_HOME_Z);
     let target = home.clone();
     const ballComing = ballState.inPlay && ((i === 0 && ballState.vel.z > 0) || (i === 1 && ballState.vel.z < 0));
     const ballOnMySide = (i === 0 && ballState.pos.z > 0) || (i === 1 && ballState.pos.z < 0);
     if (ballState.inPlay && (ballComing || ballOnMySide)) {
-      // Run to the ball's x, stay a step behind it in z so the hit zone lines up.
       target.set(clamp(ballState.pos.x, -C.SINGLES_WIDTH / 2, C.SINGLES_WIDTH / 2), 0,
         clamp(ballState.pos.z + (i === 0 ? 1.1 : -1.1), i === 0 ? 2 : -C.PLAYER_HOME_Z - 1, i === 0 ? C.PLAYER_HOME_Z + 1 : -2));
     }
-    const d = target.clone().sub(pl.position); d.y = 0;
-    const step = Math.min(d.length(), C.PLAYER_SPEED * dt);
-    if (d.length() > 0.01) pl.position.addScaledVector(d.normalize(), step);
+    // --- Phone steering -------------------------------------------------
+    const s = state.sensor[i];
+    const phoneConnected = state.playersConnected[i] && s && s._t && Date.now() - s._t < 600;
+    const phoneMode = state.movementMode === 'phone' && phoneConnected && !isAI(i) && !state.demo;
+    let vel = new THREE.Vector3();
+    if (phoneMode) {
+      const mx = clamp(s.mx || 0, -1, 1), mz = clamp(s.mz || 0, -1, 1);
+      const phoneActive = Math.abs(mx) > C.MOVE_DEADZONE || Math.abs(mz) > C.MOVE_DEADZONE;
+      if (phoneActive) {
+        // Phone input drives the player at full run speed.
+        vel.x = mx * (i === 0 ? 1 : -1) * C.PLAYER_SPEED;
+        vel.z = mz * (i === 0 ? -1 : 1) * C.PLAYER_SPEED;
+        // Weak auto-assist (35%) so the player still drifts toward the ball.
+        const d = target.clone().sub(pl.position); d.y = 0;
+        if (d.length() > 0.5) vel.addScaledVector(d.normalize(), C.PLAYER_SPEED * 0.35);
+      }
+    }
+    if (vel.lengthSq() === 0) {
+      // No phone steering: full auto-move (AI, demo, unconnected, or standing still).
+      const d = target.clone().sub(pl.position); d.y = 0;
+      const step = Math.min(d.length(), C.PLAYER_SPEED * dt);
+      if (d.length() > 0.01) pl.position.addScaledVector(d.normalize(), step);
+    } else {
+      pl.position.addScaledVector(vel, dt);
+      pl.position.x = clamp(pl.position.x, -C.SINGLES_WIDTH / 2 - 0.5, C.SINGLES_WIDTH / 2 + 0.5);
+      pl.position.z = clamp(pl.position.z, i === 0 ? 1 : -C.PLAYER_HOME_Z - 1, i === 0 ? C.PLAYER_HOME_Z + 1 : -1);
+    }
     // Face the net, lean into the run, and tilt the racket from the phone sensor.
     pl.rotation.y = i === 0 ? 0 : Math.PI;
-    const s = state.sensor[i];
     if (s && typeof s.ry === 'number') {
       pl.userData.racket.rotation.z = clamp(-s.ry / 45, -0.9, 0.9);
       pl.userData.racket.rotation.x = clamp((s.rx || 0) / 60, -0.6, 0.6);
@@ -592,6 +656,7 @@ function startMatch(demo = false) {
   state.mode = demo ? 'ai' : $('mode').value;
   state.difficulty = $('difficulty').value;
   state.matchLength = $('match-length').value;
+  state.movementMode = ($('movement') && $('movement').value) || 'phone';
   state.points = [0, 0]; state.games = [0, 0]; state.server = 0; state.rally = 0;
   if (demo) { state.mode = 'ai'; }
   $('lobby').classList.add('hidden');

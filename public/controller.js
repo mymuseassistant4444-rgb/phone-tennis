@@ -25,6 +25,16 @@ $('handedness').value = handedness;
 $('sensitivity').addEventListener('input', (e) => { threshold = +e.target.value; $('sens-val').textContent = threshold; localStorage.setItem('pt-threshold', threshold); });
 $('handedness').addEventListener('change', (e) => { handedness = e.target.value; localStorage.setItem('pt-handedness', handedness); });
 
+// --- Movement mode: how your real body moves your player -----------------
+// 'phone' (default): lean the phone to run + every real step moves you.
+// 'off': the game moves your player for you (old behaviour).
+let moveMode = localStorage.getItem('pt-move-mode') || 'phone';
+const moveModeEl = $('move-mode');
+if (moveModeEl) {
+  moveModeEl.value = moveMode;
+  moveModeEl.addEventListener('change', (e) => { moveMode = e.target.value; localStorage.setItem('pt-move-mode', moveMode); });
+}
+
 // --- Calibration -----------------------------------------------------------
 // Neutral orientation: the phone's rotation when held like a racket.
 // Aim is measured relative to this, so a player can hold the phone
@@ -109,6 +119,12 @@ let lastOrientation = null, lastRotationRate = { alpha: 0, beta: 0, gamma: 0 };
 let swingState = 'idle';          // idle | rising
 let peakMag = 0, peakTime = 0, lastSwingAt = 0;
 let lastSentSensor = null, lastSensorAt = 0;
+let lastStepAt = 0, moveX = 0, moveZ = 0; // current tilt-steering input
+function deadzone(v) {
+  const d = C.MOVE_DEADZONE;
+  if (Math.abs(v) < d) return 0;
+  return clamp((Math.abs(v) - d) / (1 - d), 0, 1) * Math.sign(v);
+}
 
 function handleMotion(e) {
   const a = e.accelerationIncludingGravity;
@@ -137,17 +153,45 @@ function handleMotion(e) {
     }
   }
 
+  // --- Real movement: tilt to run + steps to move -----------------------
+  // Tilt (relative to the calibrated neutral pose): lean the phone left /
+  // right to run sideways, tip its top forward to run toward the net,
+  // back to retreat to the baseline. This is continuous steering.
+  // Steps: a real step makes a sharp vertical bob in the linear accel.
+  // Each detected step (not while swinging) nudges the player 0.55 m in
+  // the direction the phone is currently leaning (forward by default).
+  // Honest limit: a phone has no GPS/UWB position indoors, so this is
+  // tilt + step dead-reckoning, not centimetre tracking — but a real
+  // step sideways / forward really does move your player that way.
+  const gammaRel = lastOrientation ? lastOrientation.gamma - neutral.gamma : 0;
+  const betaRel = lastOrientation ? lastOrientation.beta - neutral.beta : 0;
+  if (moveMode === 'phone') {
+    moveX = deadzone(clamp(gammaRel / C.TILT_MOVE_RANGE, -1, 1));
+    moveZ = deadzone(clamp(-betaRel / C.TILT_MOVE_RANGE, -1, 1));
+    if (mag > C.STEP_THRESHOLD && swingState === 'idle' && now - lastStepAt > C.STEP_COOLDOWN_MS) {
+      lastStepAt = now;
+      let dx = moveX, dz = moveZ;
+      if (Math.hypot(dx, dz) < 0.3) { dx = 0; dz = 1; } // stepping with no lean = forward
+      const len = Math.hypot(dx, dz); dx /= len; dz /= len;
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'move', dx: +(dx * C.STEP_SIZE).toFixed(2), dz: +(dz * C.STEP_SIZE).toFixed(2) }));
+      $('last-swing').textContent = '👣 step — you moved!';
+    }
+  } else { moveX = 0; moveZ = 0; }
+
   // --- Sensor stream: only when it changed meaningfully (bandwidth + battery).
-  // The PC uses this only to tilt the on-screen racket — it is not the hit path.
+  // The PC uses this to tilt the on-screen racket AND to steer the player
+  // (mx/mz) — it is not the hit path.
   if (now - lastSensorAt > 1000 / C.SENSOR_HZ) {
     const frame = {
       type: 'sensor',
       ax: +lx.toFixed(2), ay: +ly.toFixed(2), az: +lz.toFixed(2),
       rx: lastOrientation ? +(lastOrientation.beta - neutral.beta).toFixed(1) : 0,
       ry: lastOrientation ? +(lastOrientation.gamma - neutral.gamma).toFixed(1) : 0,
+      mx: +moveX.toFixed(2), mz: +moveZ.toFixed(2),
     };
     const changed = !lastSentSensor || Math.abs(frame.ax - lastSentSensor.ax) > C.SENSOR_EPS
-      || Math.abs(frame.ay - lastSentSensor.ay) > C.SENSOR_EPS || Math.abs(frame.ry - lastSentSensor.ry) > 3;
+      || Math.abs(frame.ay - lastSentSensor.ay) > C.SENSOR_EPS || Math.abs(frame.ry - lastSentSensor.ry) > 3
+      || Math.abs(frame.mx - (lastSentSensor.mx || 0)) > 0.1 || Math.abs(frame.mz - (lastSentSensor.mz || 0)) > 0.1;
     if (changed && ws && ws.readyState === 1) { ws.send(JSON.stringify(frame)); lastSentSensor = frame; }
     lastSensorAt = now;
   }

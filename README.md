@@ -47,6 +47,11 @@ Copy the `https://xxxx.trycloudflare.com` URL it prints, open **that** URL on th
 5. Swing when the ball reaches you. Timing matters: a swing in the ±250 ms window hits; close to the ideal contact point = **PERFECT!** (faster ball + slow-mo). A wild swing = miss.
 6. Aim left/right by tilting the phone at the moment of the swing. Harder swing = faster, deeper ball.
 
+## Run on Windows with the free Cloudflare Tunnel
+Unzip the folder, double-click **`start.bat`**, and wait for the public link (`https://....trycloudflare.com`) to appear — no account, no card. Open that link on the PC, scan the QR with your phone, and play. The link changes every time you run the file.
+- First run: the file installs the Node dependencies (`npm install`) and downloads `cloudflared.exe` automatically (you need Node.js installed — https://nodejs.org, LTS).
+- The game server runs on `http://localhost:3000` on your PC; the tunnel just exposes it.
+
 ## Training mode (wall) — the only mode for now
 Solo training: you face a brick wall at the far end, hit the ball at it, and it comes straight back. No opponent, no points — the score is your rally: how many hits in a row before you let the ball drop twice on your side. Serve by swinging, then keep the rally going. Your best rally is saved on the PC.
 

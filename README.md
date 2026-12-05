@@ -47,7 +47,17 @@ Copy the `https://xxxx.trycloudflare.com` URL it prints, open **that** URL on th
 5. Swing when the ball reaches you. Timing matters: a swing in the ±250 ms window hits; close to the ideal contact point = **PERFECT!** (faster ball + slow-mo). A wild swing = miss.
 6. Aim left/right by tilting the phone at the moment of the swing. Harder swing = faster, deeper ball.
 
-**Moving in the game (real movement, v2):** no tilt steering — leaning is posture, not movement, and it drifts. Two accurate methods instead: (1) **Real steps:** every real step moves your player in the direction you actually stepped — the direction comes from the step's own acceleration vector, not from the phone's tilt. Step right → player goes right, step forward → toward the net. (2) **Virtual joystick:** drag the joystick on the phone screen — exact, no drift at all. A weak auto-assist still helps you reach the ball, and if you stand still the game takes over. On the phone you can switch Move to **Auto**; on the PC lobby you can pick Movement: Phone or Auto. Honest limit: a phone has no indoor position tracking, so steps are dead-reckoning, not centimetre GPS — but a real step sideways really does move your player sideways.
+## Training mode (wall) — the only mode for now
+Solo training: you face a brick wall at the far end, hit the ball at it, and it comes straight back. No opponent, no points — the score is your rally: how many hits in a row before you let the ball drop twice on your side. Serve by swinging, then keep the rally going. Your best rally is saved on the PC.
+
+**Organised movement:** the player no longer teleports toward the ball. Movement is velocity-based — the character accelerates into a run and decelerates to a smooth stop, leans into the run, and the legs actually swing while running. In training you stay in an organised baseline zone (mostly sideways shuffles, a little forward/back), always facing the wall.
+
+**Moving in real life → moving in the game (4 ways):**
+1. **📷 Webcam body tracking (new, the most direct):** on the PC lobby tap "Enable camera movement", allow the camera, stand in front of the PC. The camera watches your shoulders/hips (MediaPipe Pose, on-device — nothing is recorded or uploaded): move left/right in real life and your character moves left/right; step toward/away from the PC and they step toward/away from the wall. No phone needed for movement.
+2. **Real steps (phone):** every real step moves your player in the direction you actually stepped — the direction comes from the step's own acceleration vector, not from the phone's tilt.
+3. **Virtual joystick (phone):** drag the joystick on the phone screen — exact, no drift at all.
+4. **Keyboard arrows (PC):** ← → ↑ ↓ move the player — exact, also handy for testing.
+A weak auto-assist still helps you reach the ball, and if you stand still the game takes over. Honest limit: steps are dead-reckoning (a phone has no indoor position tracking), but the webcam method is true position tracking — you really are where your character is, left/right.
 
 **Serve:** serves now fly on a high arc that clears the net by a safe margin (fixed 2026-12-05 — the old flat serve hit the net every time, human or AI).
 

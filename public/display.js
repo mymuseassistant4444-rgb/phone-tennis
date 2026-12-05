@@ -651,8 +651,12 @@ function movePlayers(dt) {
     if (i === 0 && state.camMove.active && Date.now() - state.camMove.lastSeen < 800) {
       const tx = clamp(state.camMove.x * (C.SINGLES_WIDTH / 2 - 0.5), -C.SINGLES_WIDTH / 2, C.SINGLES_WIDTH / 2);
       const tz = clamp(8.5 + state.camMove.z * 2.5, C.TRAINING_ZONE_Z_MIN, C.TRAINING_ZONE_Z_MAX);
-      dv.set(clamp((tx - pl.position.x) * 2.2, -C.PLAYER_MAX_SPEED, C.PLAYER_MAX_SPEED), 0,
-        clamp((tz - pl.position.z) * 2.2, -C.PLAYER_MAX_SPEED * C.TRAINING_FWD_SPEED, C.PLAYER_MAX_SPEED * C.TRAINING_FWD_SPEED));
+      // Fast approach (gain 6, not 2.2): the old gain made the character
+      // crawl toward the target long after the player had moved. Snap to
+      // a stop inside 15 cm so it never creeps forever.
+      const gx = Math.abs(tx - pl.position.x) < 0.15 ? 0 : clamp((tx - pl.position.x) * 6, -C.PLAYER_MAX_SPEED, C.PLAYER_MAX_SPEED);
+      const gz = Math.abs(tz - pl.position.z) < 0.15 ? 0 : clamp((tz - pl.position.z) * 6, -C.PLAYER_MAX_SPEED * C.TRAINING_FWD_SPEED, C.PLAYER_MAX_SPEED * C.TRAINING_FWD_SPEED);
+      dv.set(gx, 0, gz);
     } else if (phoneMode) {
       // 2) Phone joystick (mx/mz) — exact steering, no drift.
       const mx = clamp(s.mx || 0, -1, 1), mz = clamp(s.mz || 0, -1, 1);
@@ -742,7 +746,7 @@ async function startCameraTracking() {
       },
       runningMode: 'VIDEO', numPoses: 1, minPoseDetectionConfidence: 0.5, minTrackingConfidence: 0.5,
     });
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 }, audio: false });
     if (!camVideo) {
       camVideo = document.createElement('video');
       camVideo.muted = true; camVideo.playsInline = true;
@@ -753,18 +757,26 @@ async function startCameraTracking() {
     state.camMove.calib = null;
     $('cam-status').textContent = '📷 Camera on — stand in frame, move left / right!';
     btn.textContent = '📷 Camera movement ON';
+    let lastVideoTime = -1;
     const loop = () => {
       if (!poseLandmarker || camVideo.readyState < 2) { requestAnimationFrame(loop); return; }
+      // Don't detect the same video frame twice: at 60 fps rAF the camera
+      // only delivers ~30 new frames/s, and re-detecting a stale frame
+      // just adds lag. This was a big part of the delay.
+      if (camVideo.currentTime === lastVideoTime) { requestAnimationFrame(loop); return; }
+      lastVideoTime = camVideo.currentTime;
       const res = poseLandmarker.detectForVideo(camVideo, performance.now());
       const lm = res.landmarks && res.landmarks[0];
       if (lm) {
         const cx = (lm[11].x + lm[12].x + lm[23].x + lm[24].x) / 4; // shoulders + hips centre
         const torsoW = Math.max(Math.abs(lm[11].x - lm[12].x), 0.05); // shoulder width — closer = wider
         if (state.camMove.calib == null) state.camMove.calib = { cx, torsoW };
-        // Raw frame (not mirrored): the player's right is frame-left, so
-        // moving right in real life makes cx smaller -> x goes negative
-        // -> court -x, which IS the player's right when facing the wall.
-        state.camMove.x = clamp((cx - state.camMove.calib.cx) / state.camMove.calib.torsoW, -1, 1);
+        // DIRECTION (fixed 2026-12-06): the player faces the wall (-z),
+        // so their right hand is court +x. In the raw camera frame the
+        // player moving right makes cx SMALLER, so x = (calib - cx):
+        // right -> positive -> court +x. The old sign was backwards —
+        // moving right moved the character left.
+        state.camMove.x = clamp((state.camMove.calib.cx - cx) / state.camMove.calib.torsoW, -1, 1);
         state.camMove.z = clamp((torsoW - state.camMove.calib.torsoW) / state.camMove.calib.torsoW, -1, 1);
         state.camMove.active = true; state.camMove.lastSeen = Date.now();
       } else if (Date.now() - state.camMove.lastSeen > 1000) state.camMove.active = false;

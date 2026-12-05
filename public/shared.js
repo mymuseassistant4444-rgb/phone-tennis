@@ -24,6 +24,27 @@ window.PHONE_TENNIS = {
   NET_CLEARANCE_Y: 1.85,    // min ball height over the net — below this a shot is re-arced, never a net fault by construction
   SERVE_MIN_FLIGHT: 0.85,   // serves fly longer (higher arc) than flat rally hits
 
+  // Training mode (wall) — solo, player vs the wall only (2026-12-05).
+  // The wall stands behind the far baseline; the player hits the ball
+  // at it, it bounces off and comes back. No opponent, no points — the
+  // score is the rally: how many hits in a row before the ball is let
+  // drop twice on your side.
+  WALL_Z: -13.5,          // wall plane (behind the far baseline at -11.885)
+  WALL_HEIGHT: 4.0,
+  WALL_WIDTH: 14,
+  WALL_RETURN_SPEED: 20,  // speed of the ball coming back off the wall
+  WALL_MISS_Z: 12.5,      // ball past this without a hit = rally over
+
+  // Organised movement (training): velocity-based, no teleporting.
+  // The player accelerates into a run and decelerates to a stop, stays
+  // in the baseline zone, and runs sideways with a proper leg swing.
+  PLAYER_ACCEL: 34,       // m/s^2 toward the desired run velocity
+  PLAYER_DECEL: 26,       // m/s^2 when no input (smooth stop)
+  PLAYER_MAX_SPEED: 7.5,
+  TRAINING_ZONE_Z_MIN: 6.0,  // organised zone: near the baseline only
+  TRAINING_ZONE_Z_MAX: 11.0,
+  TRAINING_FWD_SPEED: 0.45,  // forward/back is slower than sideways (lateral game)
+
   // Real movement (phone -> player) — see controller.js
   MOVE_DEADZONE: 0.12,      // tilt below this is ignored (holding still)
   TILT_MOVE_RANGE: 30,      // degrees of tilt that map to full run speed

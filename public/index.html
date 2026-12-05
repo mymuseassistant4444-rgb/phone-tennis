@@ -37,39 +37,27 @@
       <p class="hint">Scan with your phone camera,<br>then tap <b>Join</b></p>
       <div id="players-status">
         <div class="p-status" id="ps1"><span class="dot"></span> Player 1 — waiting…</div>
-        <div class="p-status" id="ps2"><span class="dot"></span> Player 2 — waiting…</div>
+        <div class="p-status" id="ps2">🧱 Training — only Player 1 plays</div>
       </div>
       <p class="hint small" id="join-url"></p>
     </div>
     <div class="menu">
-      <label>Mode
+      <label>Mode — training only for now
         <select id="mode">
-          <option value="ai">1 Player vs AI 🤖</option>
-          <option value="2p" selected>2 Players 👥</option>
+          <option value="wall" selected>🧱 Training — you vs the wall</option>
         </select>
       </label>
-      <label>AI Difficulty
-        <select id="difficulty">
-          <option value="easy">Easy</option>
-          <option value="medium" selected>Medium</option>
-          <option value="hard">Hard</option>
-        </select>
-      </label>
-      <label>Movement — how players run
+      <label>Movement — how you run
         <select id="movement">
           <option value="phone" selected>Phone — real steps + joystick 🏃</option>
-          <option value="auto">Auto — players run themselves</option>
+          <option value="camera">Camera — move your body in front of the PC 📷</option>
+          <option value="auto">Auto — player runs himself</option>
         </select>
       </label>
-      <label>Match length
-        <select id="match-length">
-          <option value="tennis" selected>Real tennis (15/30/40)</option>
-          <option value="quick">First to 5 — quick ⚡</option>
-        </select>
-      </label>
-      <button id="start-btn" class="big-btn">▶ START MATCH</button>
-      <button id="demo-btn" class="ghost-btn">Watch a demo rally (no phone needed)</button>
-      <p class="keys">P pause &nbsp;·&nbsp; F fullscreen &nbsp;·&nbsp; R restart &nbsp;·&nbsp; H clean mode &nbsp;·&nbsp; D debug &nbsp;·&nbsp; M mute</p>
+      <button id="cam-btn" class="ghost-btn">📷 Enable camera movement</button>
+      <p class="hint small" id="cam-status">Camera: stand in front of the PC and move left / right — your character follows. Nothing is recorded or uploaded.</p>
+      <button id="start-btn" class="big-btn">▶ START TRAINING</button>
+      <p class="keys">P pause &nbsp;·&nbsp; F fullscreen &nbsp;·&nbsp; R restart &nbsp;·&nbsp; H clean mode &nbsp;·&nbsp; D debug &nbsp;·&nbsp; M mute &nbsp;·&nbsp; ← → move</p>
       <p class="hint small">Longest rally: <b id="best-rally">0</b> &nbsp;·&nbsp; Works over HTTPS — deploy on Render or use Cloudflare Tunnel (see README)</p>
     </div>
   </div>

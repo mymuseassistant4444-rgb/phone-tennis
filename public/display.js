@@ -13,12 +13,15 @@ const rand = (a, b) => a + Math.random() * (b - a);
 const state = {
   phase: 'lobby',            // lobby | serve | rally | pointEnd | replay | over | paused
   prevPhase: 'lobby',
-  mode: '2p', difficulty: 'medium', matchLength: 'tennis', movementMode: 'phone',
+  mode: 'wall', difficulty: 'medium', matchLength: 'tennis', movementMode: 'phone',
   points: [0, 0],            // tennis points (0..3 = 0/15/30/40) or plain count in quick mode
   games: [0, 0],
   server: 0,                 // who serves next point
   receiver: 1,
   rally: 0, longestRally: parseInt(localStorage.getItem('pt-longest-rally') || '0', 10),
+  wallHits: 0, wallBest: parseInt(localStorage.getItem('pt-wall-best') || '0', 10),
+  camMove: { active: false, x: 0, z: 0, lastSeen: 0, calib: null }, // webcam body tracking (see startCameraTracking)
+  keys: {},                  // keyboard arrows on the PC (exact control / testing)
   timeScale: 1, slowmoUntil: 0,
   shake: 0, muted: false,
   ballInPlay: false, bounces: 0, lastHitter: -1,
@@ -156,7 +159,22 @@ const net = new THREE.Mesh(new THREE.BoxGeometry(C.COURT_WIDTH + 1, C.NET_HEIGHT
 net.position.set(0, C.NET_HEIGHT / 2, 0); scene.add(net);
 box(0.12, C.NET_HEIGHT, 0.12, 0xdddddd, -C.COURT_WIDTH / 2, C.NET_HEIGHT / 2, 0);
 box(0.12, C.NET_HEIGHT, 0.12, 0xdddddd, C.COURT_WIDTH / 2, C.NET_HEIGHT / 2, 0);
-// Simple stadium: 4 low stands so the frame reads as a stadium, not a void.
+// Training wall: a big brick wall behind the far baseline. The player
+// hits the ball at it and it comes straight back. Hidden unless the
+// mode is training (wall).
+const wall = new THREE.Group();
+{
+  const w = box(C.WALL_WIDTH, C.WALL_HEIGHT, 0.4, 0xb45309, 0, C.WALL_HEIGHT / 2, C.WALL_Z, true);
+  wall.add(w);
+  // Brick lines so it reads as a wall, not a slab.
+  for (let y = 0.5; y < C.WALL_HEIGHT; y += 0.5) {
+    const l = new THREE.Mesh(new THREE.BoxGeometry(C.WALL_WIDTH, 0.04, 0.42), mat(0x92400e));
+    l.position.set(0, y, C.WALL_Z); wall.add(l);
+  }
+  const label = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.9, 0.1), mat(0xfde047));
+  label.position.set(0, C.WALL_HEIGHT - 0.6, C.WALL_Z + 0.25); wall.add(label);
+}
+wall.visible = false; scene.add(wall);
 [[-16, -14], [16, -14], [-16, 14], [16, 14]].forEach(([x, z]) => box(6, 3, 18, 0x475569, x, 1.5, z));
 // A few clouds (flat white blobs) for the sky.
 for (let i = 0; i < 5; i++) {
@@ -173,6 +191,18 @@ function makePlayer(color, isP1) {
   head.position.y = 2.05; head.castShadow = true; g.add(head);
   const cap = new THREE.Mesh(new THREE.SphereGeometry(0.34, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2), mat(color));
   cap.position.y = 2.1; g.add(cap);
+  // Legs — pivoted at the hip so the run animation can swing them.
+  // This is what makes the movement look organised: when the player
+  // runs, the legs actually alternate; when they stop, they settle.
+  function leg(x) {
+    const pivot = new THREE.Group();
+    pivot.position.set(x, 0.62, 0);
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.09, 0.62, 8), mat(0x1e293b));
+    m.position.y = -0.31; m.castShadow = true; pivot.add(m); g.add(pivot); return pivot;
+  }
+  g.userData.legL = leg(-0.18); g.userData.legR = leg(0.18);
+  g.userData.vel = new THREE.Vector3();   // organised movement: velocity, not teleport
+  g.userData.runPhase = 0;
   const racket = new THREE.Group();
   const rim = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.06, 8, 20), mat(0x222222, 0.4));
   const strings = new THREE.Mesh(new THREE.CircleGeometry(0.38, 20),
@@ -231,9 +261,46 @@ function resetBallForServe() {
   ballState.vel.set(0, 0, 0); ballState.spin = 0; ballState.inPlay = false;
   state.bounces = 0; state.rally = 0; state.serveWait = true; state.phase = 'serve';
   updateScoreboard();
+  if (state.mode === 'wall') {
+    $('banner').textContent = '🧱 Hit the ball at the wall — swing your phone!';
+    $('banner').classList.add('show');
+    sendToPhone(0, { type: 'serve' });
+    return;
+  }
   $('banner').textContent = `Player ${s + 1} to serve — swing your phone!`;
   $('banner').classList.add('show');
   sendToPhone(s, { type: 'serve' });
+}
+
+// -------------------------------------------------- training (wall) logic
+// In training there is no opponent and no points. The score is the
+// rally: consecutive hits at the wall. Letting the ball bounce twice on
+// your side ends the rally and the ball is served again.
+function endWallRally(reason) {
+  state.ballInPlay = false; ballState.inPlay = false;
+  const hits = state.wallHits;
+  if (hits > state.wallBest) {
+    state.wallBest = hits;
+    localStorage.setItem('pt-wall-best', String(hits));
+    popup(`NEW BEST! ${hits} HITS!`, '🏆');
+  } else {
+    popup(reason === 'NET' ? 'INTO THE NET!' : 'BALL DROPPED!', `Rally: ${hits} hits · Best ${state.wallBest}`);
+  }
+  sfx.cheer();
+  state.phase = 'pointEnd';
+  updateScoreboard();
+  setTimeout(() => { state.wallHits = 0; state.server = 0; resetBallForServe(); }, 2200);
+}
+// Velocity that hits a point ON the wall (y = 1.2..2.6 m, above the net,
+// below the wall top) after time T. Unlike velocityTo() (which lands the
+// ball at y=0), this keeps the ball in the air when it reaches the wall.
+function velocityToWall(target, from, speed) {
+  const dx = target.x - from.x, dy = target.y - from.y, dz = target.z - from.z;
+  const dist = Math.hypot(dx, dz);
+  const T = clamp(dist / speed, 0.5, 1.2);
+  const vx = dx / T, vz = dz / T;
+  const vy = (dy - 0.5 * C.GRAVITY * T * T) / T; // arrive at target.y at time T
+  return new THREE.Vector3(vx, vy, vz);
 }
 
 // -------------------------------------------------------------- UI helpers
@@ -255,6 +322,15 @@ function scoreText() {
 }
 function updateScoreboard() {
   $('scoreboard').classList.remove('hidden');
+  if (state.mode === 'wall') {
+    $('sb-name1').textContent = '🧱 WALL TRAINING';
+    $('sb-score1').textContent = state.wallHits;
+    $('sb-name2').textContent = 'Best';
+    $('sb-score2').textContent = state.wallBest;
+    $('sb-games').textContent = 'Hits in a row';
+    $('sb-rally').textContent = `Rally ${state.rally}`;
+    return;
+  }
   $('sb-score1').textContent = state.matchLength === 'quick' ? state.points[0] : C.POINTS_LABELS[Math.min(state.points[0], 3)];
   $('sb-score2').textContent = state.matchLength === 'quick' ? state.points[1] : C.POINTS_LABELS[Math.min(state.points[1], 3)];
   $('sb-games').textContent = state.matchLength === 'quick' ? scoreText() : `${state.games[0]} – ${state.games[1]}  ·  ${scoreText()}`;
@@ -358,14 +434,24 @@ function doHit(playerIndex, swing, quality) {
   const power = clamp(swing.power ?? 0.6, 0.15, 1);
   const aim = clamp(swing.aim ?? 0, -1, 1);
   const speed = clamp(C.BASE_HIT_SPEED + power * 14 + (quality === 'PERFECT' ? 5 : 0), C.MIN_HIT_SPEED, C.MAX_BALL_SPEED);
-  const target = targetFor(playerIndex, aim, power);
-  // AI / human error: a small chance the ball lands out (harder on Easy).
-  const err = state.mode === 'ai' && playerIndex === 1 ? { easy: 0.22, medium: 0.12, hard: 0.06 }[state.difficulty] : 0.04;
-  if (Math.random() < err) target.x = (C.SINGLES_WIDTH / 2 + rand(0.5, 1.6)) * (Math.random() < 0.5 ? -1 : 1);
-  ballState.vel.copy(velocityTo(target, ballState.pos, speed));
+  if (state.mode === 'wall') {
+    // Training: hit AT the wall, not at an opponent. Aim picks the spot
+    // on the wall; the ball arrives there in the air, 1.3–2.4 m high.
+    const wallTarget = new THREE.Vector3(
+      clamp(aim * (C.WALL_WIDTH / 2 - 1.2) + rand(-0.4, 0.4), -C.WALL_WIDTH / 2 + 0.5, C.WALL_WIDTH / 2 - 0.5),
+      rand(1.3, 2.4), C.WALL_Z + 0.2);
+    ballState.vel.copy(velocityToWall(wallTarget, ballState.pos, speed));
+  } else {
+    const target = targetFor(playerIndex, aim, power);
+    // AI / human error: a small chance the ball lands out (harder on Easy).
+    const err = state.mode === 'ai' && playerIndex === 1 ? { easy: 0.22, medium: 0.12, hard: 0.06 }[state.difficulty] : 0.04;
+    if (Math.random() < err) target.x = (C.SINGLES_WIDTH / 2 + rand(0.5, 1.6)) * (Math.random() < 0.5 ? -1 : 1);
+    ballState.vel.copy(velocityTo(target, ballState.pos, speed));
+  }
   ballState.spin = swing.direction === 'backhand' ? -0.6 : 0.8; // slice vs topspin
   ballState.inPlay = true; state.ballInPlay = true; state.lastHitter = playerIndex;
   state.bounces = 0; state.rally++;
+  if (state.mode === 'wall') state.wallHits++;
   if (state.rally > 0) updateScoreboard();
   sfx.hit(power);
   burst(ballState.pos, 0xffffff, quality === 'PERFECT' ? 40 : 18, 5 + power * 6);
@@ -380,11 +466,18 @@ function onSwing(playerIndex, swing) {
   if (state.phase === 'serve' && state.serveWait) {
     if (playerIndex !== state.server) return; // only the server serves
     const power = clamp(swing.power ?? 0.6, 0.2, 1);
-    const target = targetFor(playerIndex, swing.aim ?? 0, power);
-    target.z *= 0.85;
-    // Serves must land in the service box (inside the service line).
-    target.z = clamp(target.z, -C.SERVICE_LINE_Z + 0.4, C.SERVICE_LINE_Z - 0.4);
-    ballState.vel.copy(velocityTo(target, ballState.pos, C.BASE_HIT_SPEED + power * 10));
+    if (state.mode === 'wall') {
+      // Training serve: straight at the wall, in the air.
+      const wallTarget = new THREE.Vector3(
+        clamp((swing.aim ?? 0) * 3, -3, 3), rand(1.4, 2.2), C.WALL_Z + 0.2);
+      ballState.vel.copy(velocityToWall(wallTarget, ballState.pos, C.BASE_HIT_SPEED + power * 10));
+    } else {
+      const target = targetFor(playerIndex, swing.aim ?? 0, power);
+      target.z *= 0.85;
+      // Serves must land in the service box (inside the service line).
+      target.z = clamp(target.z, -C.SERVICE_LINE_Z + 0.4, C.SERVICE_LINE_Z - 0.4);
+      ballState.vel.copy(velocityTo(target, ballState.pos, C.BASE_HIT_SPEED + power * 10));
+    }
     ballState.spin = 0.4; ballState.inPlay = true; state.ballInPlay = true;
     state.lastHitter = playerIndex; state.serveWait = false; state.phase = 'rally'; state.bounces = 0;
     $('banner').classList.remove('show');
@@ -452,7 +545,27 @@ function stepPhysics(dt) {
   if (Math.sign(prevZ) !== Math.sign(p.z) && p.z !== 0 && Math.abs(p.z) < 1 && p.y < C.NET_HEIGHT + C.BALL_RADIUS) {
     sfx.net(); burst(new THREE.Vector3(p.x, p.y, 0), 0xaaaaaa, 10, 3);
     v.z *= -0.15; v.x *= 0.5; v.y = Math.min(v.y, 0.5); // ball dies on the net
-    if (state.lastHitter >= 0 && state.bounces === 0) awardPoint(1 - state.lastHitter, 'NET');
+    if (state.lastHitter >= 0 && state.bounces === 0) {
+      if (state.mode === 'wall') { endWallRally('NET'); return; }
+      awardPoint(1 - state.lastHitter, 'NET');
+    }
+    return;
+  }
+  // Training wall: the ball hits the wall and comes back at the player.
+  // The return is aimed to land on the player's side near where they
+  // stand (with a little spread), so the rally stays playable. The ball
+  // is then "free" (lastHitter = -1) so the player can hit it again.
+  if (state.mode === 'wall' && prevZ > C.WALL_Z && p.z <= C.WALL_Z + C.BALL_RADIUS && v.z < 0 && p.y < C.WALL_HEIGHT) {
+    p.z = C.WALL_Z + C.BALL_RADIUS;
+    const px = players[0].position.x;
+    const retTarget = new THREE.Vector3(
+      clamp(px + rand(-2.5, 2.5), -C.SINGLES_WIDTH / 2 + 0.5, C.SINGLES_WIDTH / 2 - 0.5),
+      0, rand(5.5, 9.5));
+    const retSpeed = clamp(v.length() * 0.9, C.MIN_HIT_SPEED, 26);
+    v.copy(velocityTo(retTarget, p, retSpeed));
+    ballState.spin = 0.3;
+    state.lastHitter = -1; state.bounces = 0;
+    sfx.bounce(); burst(new THREE.Vector3(p.x, p.y, C.WALL_Z + 0.3), 0xfde047, 14, 4);
     return;
   }
   // Bounce.
@@ -462,6 +575,13 @@ function stepPhysics(dt) {
     v.x *= (1 + ballState.spin * 0.08); v.z *= (1 + ballState.spin * 0.08);
     sfx.bounce(); burst(new THREE.Vector3(p.x, 0.1, p.z), 0xd9c9a3, 8, 2.5);
     state.bounces++;
+    if (state.mode === 'wall') {
+      // Training: first bounce on your side is fine — play it. Second
+      // bounce means you let it drop: rally over, serve again.
+      if (state.bounces === 2) { endWallRally('DROP'); return; }
+      if (Math.abs(v.y) < 1.2) { v.y = 0; }
+      return;
+    }
     const side = p.z > 0 ? 0 : 1; // which half did it land in
     lastBounceSide = side;
     const inCourt = Math.abs(p.x) <= C.SINGLES_WIDTH / 2 && Math.abs(p.z) <= C.COURT_LENGTH / 2;
@@ -479,22 +599,25 @@ function stepPhysics(dt) {
   }
   // Ball flew out of the arena without bouncing (smashed long) — safety net.
   if (Math.abs(p.x) > 30 || Math.abs(p.z) > 30 || p.y < -1) {
+    if (state.mode === 'wall') { endWallRally('DROP'); return; }
     awardPoint(1 - (state.lastHitter >= 0 ? state.lastHitter : 0), 'OUT');
   }
 }
 
 // ------------------------------------------------------------ movement
-// REAL MOVEMENT (2026-12-05): a phone player now moves their character
-// with their own body, not just the swing.
-//   - Tilt/lean the phone left/right/forward/back -> the player runs that
-//     way (continuous, from the sensor stream, mx/mz in [-1, 1]).
-//   - Actually walking/stepping -> each detected step nudges the player
-//     0.55 m in the direction the phone is leaning (a 'move' event).
-// The phone's "forward" is toward the net for both players; left/right
-// are flipped for P2 because P2 faces the opposite way.
-// Auto-move is NOT gone: it stays as a weak assist (35%) while the phone
-// is steering, and takes over fully when there is no phone input, so a
-// player who stands still can still reach the ball. AI / demo = full auto.
+// ORGANISED MOVEMENT (2026-12-05, training): the player no longer
+// teleports toward the ball. Movement is velocity-based — the character
+// accelerates into a run, decelerates to a smooth stop, leans into the
+// run, and the legs actually swing while running. In training the player
+// stays in an organised baseline zone (mostly sideways shuffles, little
+// forward/back), always facing the wall.
+// Inputs, in priority order:
+//   1. WEBCAM body tracking (new): the PC camera watches the player —
+//      move left/right in real life and the character follows (see
+//      startCameraTracking below). No phone needed for movement.
+//   2. Phone joystick / real steps (mx/mz + 'move' events, v2).
+//   3. Keyboard arrows on the PC (exact, also for testing).
+//   4. Weak auto-assist toward the ball when the player gives no input.
 function onStepMove(playerIndex, m) {
   if (state.phase === 'paused' || state.phase === 'lobby' || state.phase === 'over') return;
   if (typeof playerIndex !== 'number' || !players[playerIndex]) return;
@@ -507,6 +630,10 @@ function onStepMove(playerIndex, m) {
 }
 function movePlayers(dt) {
   players.forEach((pl, i) => {
+    // Training: no opponent — hide P2 entirely.
+    if (state.mode === 'wall' && i === 1) { pl.visible = false; return; }
+    pl.visible = true;
+    const u = pl.userData;
     const home = new THREE.Vector3(0, 0, i === 0 ? C.PLAYER_HOME_Z : -C.PLAYER_HOME_Z);
     let target = home.clone();
     const ballComing = ballState.inPlay && ((i === 0 && ballState.vel.z > 0) || (i === 1 && ballState.vel.z < 0));
@@ -515,49 +642,138 @@ function movePlayers(dt) {
       target.set(clamp(ballState.pos.x, -C.SINGLES_WIDTH / 2, C.SINGLES_WIDTH / 2), 0,
         clamp(ballState.pos.z + (i === 0 ? 1.1 : -1.1), i === 0 ? 2 : -C.PLAYER_HOME_Z - 1, i === 0 ? C.PLAYER_HOME_Z + 1 : -2));
     }
-    // --- Phone steering -------------------------------------------------
+    // --- Desired velocity from the inputs ------------------------------
+    let dv = new THREE.Vector3();
     const s = state.sensor[i];
     const phoneConnected = state.playersConnected[i] && s && s._t && Date.now() - s._t < 600;
     const phoneMode = state.movementMode === 'phone' && phoneConnected && !isAI(i) && !state.demo;
-    let vel = new THREE.Vector3();
-    if (phoneMode) {
+    // 1) Webcam body tracking — the player IS the controller.
+    if (i === 0 && state.camMove.active && Date.now() - state.camMove.lastSeen < 800) {
+      const tx = clamp(state.camMove.x * (C.SINGLES_WIDTH / 2 - 0.5), -C.SINGLES_WIDTH / 2, C.SINGLES_WIDTH / 2);
+      const tz = clamp(8.5 + state.camMove.z * 2.5, C.TRAINING_ZONE_Z_MIN, C.TRAINING_ZONE_Z_MAX);
+      dv.set(clamp((tx - pl.position.x) * 2.2, -C.PLAYER_MAX_SPEED, C.PLAYER_MAX_SPEED), 0,
+        clamp((tz - pl.position.z) * 2.2, -C.PLAYER_MAX_SPEED * C.TRAINING_FWD_SPEED, C.PLAYER_MAX_SPEED * C.TRAINING_FWD_SPEED));
+    } else if (phoneMode) {
+      // 2) Phone joystick (mx/mz) — exact steering, no drift.
       const mx = clamp(s.mx || 0, -1, 1), mz = clamp(s.mz || 0, -1, 1);
-      const phoneActive = Math.abs(mx) > C.MOVE_DEADZONE || Math.abs(mz) > C.MOVE_DEADZONE;
-      if (phoneActive) {
-        // Phone input drives the player at full run speed.
-        vel.x = mx * (i === 0 ? 1 : -1) * C.PLAYER_SPEED;
-        vel.z = mz * (i === 0 ? -1 : 1) * C.PLAYER_SPEED;
-        // Weak auto-assist (35%) so the player still drifts toward the ball.
-        const d = target.clone().sub(pl.position); d.y = 0;
-        if (d.length() > 0.5) vel.addScaledVector(d.normalize(), C.PLAYER_SPEED * 0.35);
+      if (Math.abs(mx) > C.MOVE_DEADZONE || Math.abs(mz) > C.MOVE_DEADZONE) {
+        dv.x = mx * (i === 0 ? 1 : -1) * C.PLAYER_MAX_SPEED;
+        dv.z = mz * (i === 0 ? -1 : 1) * C.PLAYER_MAX_SPEED;
       }
     }
-    if (vel.lengthSq() === 0) {
-      // No phone steering: full auto-move (AI, demo, unconnected, or standing still).
+    // 3) Keyboard arrows on the PC (exact control, also for testing).
+    if (i === 0) {
+      const kx = (state.keys['ArrowRight'] ? 1 : 0) - (state.keys['ArrowLeft'] ? 1 : 0);
+      const kz = (state.keys['ArrowDown'] ? 1 : 0) - (state.keys['ArrowUp'] ? 1 : 0);
+      if (kx || kz) { dv.x = kx * C.PLAYER_MAX_SPEED; dv.z = kz * C.PLAYER_MAX_SPEED * C.TRAINING_FWD_SPEED; }
+    }
+    // 4) Weak auto-assist toward the ball when the player gives no input.
+    if (dv.lengthSq() === 0 && ballState.inPlay && (ballComing || ballOnMySide)) {
       const d = target.clone().sub(pl.position); d.y = 0;
-      const step = Math.min(d.length(), C.PLAYER_SPEED * dt);
-      if (d.length() > 0.01) pl.position.addScaledVector(d.normalize(), step);
+      if (d.length() > 0.5) dv.addScaledVector(d.normalize(), C.PLAYER_MAX_SPEED * 0.35);
+    }
+    // Training zone: organised — sideways is the game, forward/back is
+    // small, and the player never wanders past the baseline or the net.
+    if (state.mode === 'wall' && i === 0) dv.z *= C.TRAINING_FWD_SPEED;
+    // --- Velocity smoothing: accelerate into the run, decelerate out ---
+    const diff = dv.clone().sub(u.vel);
+    const maxDelta = (dv.lengthSq() > 0.01 ? C.PLAYER_ACCEL : C.PLAYER_DECEL) * dt;
+    if (diff.length() > maxDelta) diff.setLength(maxDelta);
+    u.vel.add(diff);
+    pl.position.addScaledVector(u.vel, dt);
+    if (state.mode === 'wall' && i === 0) {
+      pl.position.x = clamp(pl.position.x, -C.SINGLES_WIDTH / 2, C.SINGLES_WIDTH / 2);
+      pl.position.z = clamp(pl.position.z, C.TRAINING_ZONE_Z_MIN, C.TRAINING_ZONE_Z_MAX);
     } else {
-      pl.position.addScaledVector(vel, dt);
       pl.position.x = clamp(pl.position.x, -C.SINGLES_WIDTH / 2 - 0.5, C.SINGLES_WIDTH / 2 + 0.5);
       pl.position.z = clamp(pl.position.z, i === 0 ? 1 : -C.PLAYER_HOME_Z - 1, i === 0 ? C.PLAYER_HOME_Z + 1 : -1);
     }
-    // Face the net, lean into the run, and tilt the racket from the phone sensor.
+    // --- Run animation: legs swing while running, settle when stopped --
+    const speed = u.vel.length();
+    const speedF = clamp(speed / C.PLAYER_MAX_SPEED, 0, 1);
+    if (speed > 0.5) {
+      u.runPhase += dt * speed * 1.7;
+      const swing = Math.sin(u.runPhase) * 0.7 * speedF;
+      u.legL.rotation.x = swing; u.legR.rotation.x = -swing;
+      pl.position.y = Math.abs(Math.sin(u.runPhase)) * 0.07 * speedF;
+      pl.rotation.z = -clamp(u.vel.x / C.PLAYER_MAX_SPEED, -1, 1) * 0.12; // lean into the run
+    } else {
+      u.legL.rotation.x *= 0.8; u.legR.rotation.x *= 0.8;
+      pl.rotation.z *= 0.8;
+      pl.position.y = Math.abs(Math.sin(performance.now() / 500 + i * 2)) * 0.03; // idle bob
+    }
+    // Face the net / wall, and tilt the racket from the phone sensor.
     pl.rotation.y = i === 0 ? 0 : Math.PI;
     if (s && typeof s.ry === 'number') {
       pl.userData.racket.rotation.z = clamp(-s.ry / 45, -0.9, 0.9);
       pl.userData.racket.rotation.x = clamp((s.rx || 0) / 60, -0.6, 0.6);
     }
-    // Idle bob so players never look frozen.
-    pl.position.y = Math.abs(Math.sin(performance.now() / 500 + i * 2)) * 0.03;
   });
   // Track when the ball enters the receiver's hit zone (for the timing window).
-  const receiver = 1 - state.lastHitter;
-  if (state.phase === 'rally' && state.lastHitter >= 0) {
+  const receiver = state.mode === 'wall' ? 0 : (state.lastHitter < 0 ? 0 : 1 - state.lastHitter);
+  if (state.phase === 'rally' && (state.lastHitter >= 0 || state.mode === 'wall')) {
     const p = players[receiver].position;
     const d = ballState.pos.distanceTo(new THREE.Vector3(p.x, 1.1, p.z + (receiver === 0 ? -1.1 : 1.1)));
     if (d < C.HIT_ZONE_RADIUS && !state._inZone) { state.hitZoneEnterAt = Date.now(); state._inZone = true; }
     if (d >= C.HIT_ZONE_RADIUS) state._inZone = false;
+  }
+}
+
+// ------------------------------------------- webcam body tracking (new)
+// REAL MOVEMENT, method #4 (2026-12-05): the PC's own camera watches
+// the player with MediaPipe Pose (on-device, nothing is uploaded).
+// Stand in front of the PC, move left/right in real life, and your
+// character moves left/right in the game; step toward/away from the PC
+// and they step toward/away from the wall. This is the most direct
+// "real movement" there is — no phone, no tilt, no dead reckoning.
+// If the camera is denied or unavailable, joystick / steps / keyboard
+// keep working exactly as before.
+let camVideo = null, poseLandmarker = null;
+async function startCameraTracking() {
+  const btn = $('cam-btn');
+  try {
+    btn.textContent = '📷 Starting camera…'; btn.disabled = true;
+    const { FilesetResolver, PoseLandmarker } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const vision = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',
+        delegate: 'GPU',
+      },
+      runningMode: 'VIDEO', numPoses: 1, minPoseDetectionConfidence: 0.5, minTrackingConfidence: 0.5,
+    });
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+    if (!camVideo) {
+      camVideo = document.createElement('video');
+      camVideo.muted = true; camVideo.playsInline = true;
+      camVideo.style.cssText = 'position:fixed;right:12px;top:12px;width:160px;border-radius:10px;z-index:16;transform:scaleX(-1);border:2px solid #22d3ee';
+      document.body.appendChild(camVideo);
+    }
+    camVideo.srcObject = stream; await camVideo.play();
+    state.camMove.calib = null;
+    $('cam-status').textContent = '📷 Camera on — stand in frame, move left / right!';
+    btn.textContent = '📷 Camera movement ON';
+    const loop = () => {
+      if (!poseLandmarker || camVideo.readyState < 2) { requestAnimationFrame(loop); return; }
+      const res = poseLandmarker.detectForVideo(camVideo, performance.now());
+      const lm = res.landmarks && res.landmarks[0];
+      if (lm) {
+        const cx = (lm[11].x + lm[12].x + lm[23].x + lm[24].x) / 4; // shoulders + hips centre
+        const torsoW = Math.max(Math.abs(lm[11].x - lm[12].x), 0.05); // shoulder width — closer = wider
+        if (state.camMove.calib == null) state.camMove.calib = { cx, torsoW };
+        // Raw frame (not mirrored): the player's right is frame-left, so
+        // moving right in real life makes cx smaller -> x goes negative
+        // -> court -x, which IS the player's right when facing the wall.
+        state.camMove.x = clamp((cx - state.camMove.calib.cx) / state.camMove.calib.torsoW, -1, 1);
+        state.camMove.z = clamp((torsoW - state.camMove.calib.torsoW) / state.camMove.calib.torsoW, -1, 1);
+        state.camMove.active = true; state.camMove.lastSeen = Date.now();
+      } else if (Date.now() - state.camMove.lastSeen > 1000) state.camMove.active = false;
+      requestAnimationFrame(loop);
+    };
+    loop();
+  } catch (err) {
+    btn.disabled = false; btn.textContent = '📷 Camera movement';
+    $('cam-status').textContent = 'Camera unavailable — joystick / steps still work.';
   }
 }
 
@@ -591,8 +807,8 @@ function animate(now) {
     // Fixed timestep physics.
     acc += dt;
     while (acc >= C.FIXED_DT) { stepPhysics(C.FIXED_DT); acc -= C.FIXED_DT; if (state.phase !== 'rally' && state.phase !== 'serve') break; }
-    if (state.phase === 'rally') { if (isAI(1)) maybeAISwing(dt); if (state.demo && isAI(0)) maybeAISwingP0(dt); }
-    if (state.phase === 'serve' && isAI(state.server)) {
+    if (state.phase === 'rally' && state.mode !== 'wall') { if (isAI(1)) maybeAISwing(dt); if (state.demo && isAI(0)) maybeAISwingP0(dt); }
+    if (state.phase === 'serve' && state.mode !== 'wall' && isAI(state.server)) {
       if (!state._serveAi) state._serveAi = setTimeout(() => { state._serveAi = null; onSwing(state.server, { power: 0.7, aim: 0, direction: 'forehand', timestamp: Date.now() }); }, 900);
     }
     // Record for replay (ball + both players, 60 fps).
@@ -653,12 +869,17 @@ addEventListener('resize', () => {
 // ------------------------------------------------------------- controls
 function startMatch(demo = false) {
   state.demo = demo;
-  state.mode = demo ? 'ai' : $('mode').value;
-  state.difficulty = $('difficulty').value;
-  state.matchLength = $('match-length').value;
+  // For now the game is TRAINING ONLY (2026-12-05): solo vs the wall.
+  // 2P / AI modes are still in the code but not offered in the lobby.
+  state.mode = 'wall';
+  state.server = 0; state.rally = 0;
+  state.wallHits = 0;
   state.movementMode = ($('movement') && $('movement').value) || 'phone';
-  state.points = [0, 0]; state.games = [0, 0]; state.server = 0; state.rally = 0;
-  if (demo) { state.mode = 'ai'; }
+  state.points = [0, 0]; state.games = [0, 0];
+  wall.visible = true;            // the training wall appears
+  players[1].visible = false;     // no opponent in training
+  players[0].position.set(0, 0, C.PLAYER_HOME_Z);
+  players[0].userData.vel.set(0, 0, 0);
   $('lobby').classList.add('hidden');
   $('pause-overlay').classList.add('hidden');
   ac(); // unlock audio on the user gesture
@@ -666,7 +887,7 @@ function startMatch(demo = false) {
   updateScoreboard();
 }
 $('start-btn').addEventListener('click', () => startMatch(false));
-$('demo-btn').addEventListener('click', () => startMatch(true));
+$('cam-btn').addEventListener('click', startCameraTracking);
 $('mute-btn').addEventListener('click', toggleMute);
 function toggleMute() { state.muted = !state.muted; $('mute-btn').textContent = state.muted ? '🔇' : '🔊'; }
 function pauseGame(force = false) {
@@ -678,11 +899,13 @@ function pauseGame(force = false) {
   }
 }
 addEventListener('keydown', (e) => {
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) { state.keys[e.key] = true; e.preventDefault(); }
   if (e.key === 'p' || e.key === 'P') pauseGame();
   if (e.key === 'f' || e.key === 'F') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {});
-  if (e.key === 'r' || e.key === 'R') { $('pause-overlay').classList.add('hidden'); $('lobby').classList.remove('hidden'); state.phase = 'lobby'; }
+  if (e.key === 'r' || e.key === 'R') { $('pause-overlay').classList.add('hidden'); $('lobby').classList.remove('hidden'); state.phase = 'lobby'; wall.visible = false; players[1].visible = true; }
   if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('clean');
   if (e.key === 'd' || e.key === 'D') $('debug').classList.toggle('hidden');
   if (e.key === 'm' || e.key === 'M') toggleMute();
 });
+addEventListener('keyup', (e) => { if (e.key in state.keys) state.keys[e.key] = false; });
 updateScoreboard();
